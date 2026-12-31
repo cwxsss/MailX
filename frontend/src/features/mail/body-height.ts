@@ -181,6 +181,7 @@ export type BodyForwardedKeyPayload = {
 }
 
 export type BodyInputHandler = {
+  onGesture?: (dx: number, dy: number) => boolean
   onNavigate?: (direction: BodyNavigationDirection) => void
   onKey?: (payload: BodyForwardedKeyPayload) => void
 }
@@ -468,6 +469,12 @@ function onWindowMessage(event: MessageEvent) {
     const x = data.x
     const y = data.y
     if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return
+    const { dragX, dragY } = data
+    if (typeof dragX === 'number' && typeof dragY === 'number' && Number.isFinite(dragX) && Number.isFinite(dragY)) {
+      for (const inputHandler of bodyInputHandlers) {
+        if (inputHandler.onGesture?.(dragX, dragY)) return
+      }
+    }
     const selection = typeof data.selection === 'string' ? data.selection.slice(0, MAX_MENU_SELECTION_CHARS) : ''
     const link = parseContextMenuLink(data.link)
     const image = parseContextMenuImage(data.image)

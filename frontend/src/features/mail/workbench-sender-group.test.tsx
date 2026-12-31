@@ -73,6 +73,24 @@ const lastQuery = (client: Awaited<ReturnType<typeof setup>>['client']) => clien
 afterEach(() => vi.restoreAllMocks())
 
 describe('grouped sender rows', () => {
+  it('leaves the whole group with one right-button swipe after reading another message', async () => {
+    await setup(items.map((row) => ({ ...row, isRead: true })))
+    await userEvent.click(groupRow())
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    await userEvent.click(rows()[1])
+    const reader = await screen.findByRole('heading', { name: '主题 a2' })
+    fireEvent.mouseDown(reader, { button: 2, clientX: 240 })
+    fireEvent.mouseUp(reader, { button: 2, clientX: 140 })
+    fireEvent.contextMenu(document.body, { button: 2, clientX: 140 })
+    await waitFor(() => expect(groupRow()).toBeDefined())
+    expect(reader).toBeInTheDocument()
+    expect(screen.queryByRole('menu')).toBeNull()
+    fireEvent.mouseDown(groupRow(), { button: 2, clientX: 100 })
+    fireEvent.mouseUp(groupRow(), { button: 2, clientX: 180 })
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    expect(reader).toBeInTheDocument()
+  })
+
   it('keeps the same conversation viewport and reading position on group re-entry', async () => {
     const source = items.map((row) => ({ ...row, isRead: true }))
     const { client } = await setup(source)

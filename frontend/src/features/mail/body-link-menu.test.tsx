@@ -449,6 +449,16 @@ describe('body link menu resilience and host script behavior', () => {
       win.eval(script)
       doc.body.innerHTML = '<div class="mailx-page"><p id="para">Body content</p><input id="field" value="abc"></div>'
 
+      const para = doc.getElementById('para')!
+      const drag = (type: string, clientX: number) =>
+        para.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 2, clientX, clientY: 50 }))
+      drag('mousedown', 125)
+      drag('mouseup', 35)
+      drag('contextmenu', 35)
+      expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-context-menu', dragX: -90, dragY: 0 })
+      drag('contextmenu', 35)
+      expect(posted.pop()?.msg).not.toHaveProperty('dragX')
+
       // 1. Side buttons 3 & 4 do not dismiss on pointerdown, prevent default on mousedown/auxclick/mouseup, and post navigate on mouseup.
       doc.dispatchEvent(new win.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 3 }))
       doc.dispatchEvent(new win.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 4 }))

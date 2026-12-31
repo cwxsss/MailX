@@ -63,8 +63,12 @@ function page(rows: EmailSummary[]): EmailPage {
   }
 }
 
-async function setup(options: { singlePane?: boolean; startupView?: 'inbox' | 'now' } = {}) {
+async function setup(options: { singlePane?: boolean; startupView?: 'inbox' | 'now'; gestures?: boolean; browse?: boolean } = {}) {
   const client = testClient([account])
+  if (options.gestures !== undefined) {
+    const { settings } = await client.getSettings()
+    await client.updateSettings({ general: { ...settings.general, mouseGestures: options.gestures, mouseGestureBrowse: options.browse } })
+  }
   if (options.singlePane) await client.updateSettings({ layout: { readingMode: 'single' } })
   if (options.startupView) {
     const current = await client.getSettings()
@@ -112,6 +116,71 @@ afterEach(() => {
 })
 
 describe('workbench mouse and keyboard navigation', () => {
+  it('returns to the visible list first in single-pane mode and then leaves the group', async () => {
+    await setup({ singlePane: true })
+    await enterContact()
+    await userEvent.click(rowFor('主题 a1'))
+    const heading = await screen.findByRole('heading', { level: 2, name: '主题 a1' })
+    const left = (target: HTMLElement) => {
+      fireEvent.mouseDown(target, { button: 2, clientX: 150 })
+      fireEvent.mouseUp(target, { button: 2, clientX: 50 })
+    }
+    left(heading)
+    await screen.findByRole('button', { name: '返回收件箱' })
+    expect(heading).not.toBeInTheDocument()
+    left(rowFor('主题 a1'))
+    await waitFor(() => expect(rowFor('主题 b1')).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: '返回收件箱' })).toBeNull()
+  })
+
+  it('honors the gesture switch and leaves ordinary right clicks alone', async () => {
+    await setup({ gestures: false })
+    await enterContact()
+    const row = rowFor('主题 a1')
+    fireEvent.mouseDown(row, { button: 2, clientX: 150 })
+    fireEvent.mouseUp(row, { button: 2, clientX: 10 })
+    expect(screen.getByRole('button', { name: '返回收件箱' })).toBeInTheDocument()
+    fireEvent.contextMenu(row, { button: 2 })
+    expect(await screen.findByRole('menu')).toBeInTheDocument()
+  })
+
+  it('supports optional vertical gestures independently of horizontal gestures', async () => {
+    await setup({ gestures: true, browse: true })
+    await userEvent.click(rowFor('主题 a1'))
+    const heading = await screen.findByRole('heading', { level: 2, name: '主题 a1' })
+    fireEvent.mouseDown(heading, { button: 2, clientY: 50 })
+    fireEvent.mouseUp(heading, { button: 2, clientY: 140 })
+    await screen.findByRole('heading', { level: 2, name: '主题 b1' })
+  })
+
+  it('accepts only a registered body frame and falls back to its menu for small drags', async () => {
+    await setup()
+    await enterContact()
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+    const onContextMenu = vi.fn()
+    const drag = (dragX: number) => act(() => {
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'null', source: frame.contentWindow,
+        data: { type: 'mailx:body-context-menu', x: 15, y: 30, dragX, dragY: 3 },
+      }))
+    })
+    drag(-100)
+    expect(screen.getByRole('button', { name: '返回收件箱' })).toBeInTheDocument()
+    const stop = registerBodyHeightListener(frame.contentWindow!, { onContextMenu })
+    try {
+      drag(-5)
+      expect(onContextMenu).toHaveBeenCalledTimes(1)
+      drag(-100)
+      await waitFor(() => expect(rowFor('主题 b1')).toBeInTheDocument())
+      expect(screen.queryByRole('button', { name: '返回收件箱' })).toBeNull()
+      expect(onContextMenu).toHaveBeenCalledTimes(1)
+    } finally {
+      stop()
+      frame.remove()
+    }
+  })
+
   it('in single-pane mode, mouse Back closes the reader restoring scroll & focus, second Back leaves Contact, and Forward replays both', async () => {
     await setup({ singlePane: true })
     await enterContact()
