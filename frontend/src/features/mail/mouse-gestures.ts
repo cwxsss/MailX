@@ -73,7 +73,13 @@ export function createGesturePreview(label: (direction: MouseGesture) => string 
 export function listenForMouseGestures(run: (dx: number, dy: number) => boolean, preview?: (trace: GestureTrace | null) => void) {
   let start: { x: number; y: number; fromBody?: boolean } | null = null
   let suppressMenu = false
+  let pendingRelease: number | undefined
+  function clearReleaseTimer() {
+    window.clearTimeout(pendingRelease)
+    pendingRelease = undefined
+  }
   function reset() {
+    clearReleaseTimer()
     preview?.(null)
     start = null
     suppressMenu = false
@@ -104,9 +110,16 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean,
       preview?.(trace)
     },
     onGestureEscape: () => !!start?.fromBody && cancelWithEscape(),
+    onGestureRelease: (x, y) => suppressMenu || (!!start?.fromBody && finish(x, y, !navigationInputBlocked())),
   })
   function move(event: MouseEvent) {
     if (!start) return
+    // WebView2 may deliver a hover in the list before the captured frame's
+    // queued release. A hover is not a cancellation or a second release.
+    if (start.fromBody && event.buttons === 0) {
+      pendingRelease ??= window.setTimeout(reset, 250)
+      return
+    }
     if (event.buttons !== 2 || navigationInputBlocked(event)) return reset()
     preview?.({ startX: start.x, startY: start.y, x: event.clientX, y: event.clientY })
   }
@@ -116,15 +129,17 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean,
       start = { x: event.clientX, y: event.clientY }
     }
   }
-  function up(event: MouseEvent) {
-    preview?.(null)
+  function finish(x: number, y: number, allowed: boolean) {
     const from = start
+    if (!from) return false
+    clearReleaseTimer()
     start = null
-    if (!from || !eligible(event)) return
-    if (run(event.clientX - from.x, event.clientY - from.y)) {
-      event.preventDefault()
-      suppressMenu = true
-    }
+    preview?.(null)
+    suppressMenu = allowed && run(x - from.x, y - from.y)
+    return suppressMenu
+  }
+  function up(event: MouseEvent) {
+    if (finish(event.clientX, event.clientY, eligible(event))) event.preventDefault()
   }
   function context(event: MouseEvent) {
     // Windows sends contextmenu after mouseup. Never let it reach the newly

@@ -184,7 +184,7 @@ export type BodyForwardedKeyPayload = {
 export type BodyInputHandler = {
   onGesturePreview?: (trace: GestureTrace | null, begin?: boolean) => void
   onGestureEscape?: () => boolean
-  onGesture?: (dx: number, dy: number) => boolean
+  onGestureRelease?: (x: number, y: number) => boolean
   onNavigate?: (direction: BodyNavigationDirection) => void
   onKey?: (payload: BodyForwardedKeyPayload) => void
 }
@@ -265,6 +265,7 @@ const registeredEntries = new Set<BodyFrameHandlers>()
 const extraMenuDismissers = new Set<() => void>()
 const bodyInputHandlers = new Set<BodyInputHandler>()
 let tracingFrame: BodyFrameHandlers | null = null
+const suppressFrameMenu = new WeakSet<BodyFrameHandlers>()
 
 function clearFrameTrace(entry: BodyFrameHandlers) {
   if (tracingFrame !== entry) return
@@ -438,20 +439,37 @@ function onWindowMessage(event: MessageEvent) {
   const data = event.data as Record<string, unknown> | null
   if (!data || typeof data !== 'object') return
   if (data.type === 'mailx:body-gesture') {
-    if (data.end === true) return clearFrameTrace(entry)
     const { startX, startY, x, y } = data
-    if (typeof startX !== 'number' || typeof startY !== 'number' || typeof x !== 'number' || typeof y !== 'number'
-      || ![startX, startY, x, y].every(Number.isFinite)) return
     const rect = entry.gestureRect?.()
-    if (!rect || startX < 0 || startY < 0 || startX > rect.width || startY > rect.height
-      || x < 0 || y < 0 || x > rect.width || y > rect.height) return
+    // WebView2 can keep delivering events to the captured body outside its
+    // bounds. Only the press has to be inside the frame.
+    const px = rect && typeof x === 'number' ? rect.left + x : NaN
+    const py = rect && typeof y === 'number' ? rect.top + y : NaN
+    const inWindow = px >= 0 && py >= 0 && px <= window.innerWidth && py <= window.innerHeight
+    if (data.end === true) {
+      if (tracingFrame !== entry) return
+      if (data.release === true && inWindow) {
+        for (const handler of bodyInputHandlers) {
+          if (handler.onGestureRelease?.(px, py)) {
+            suppressFrameMenu.add(entry)
+            break
+          }
+        }
+      }
+      return clearFrameTrace(entry)
+    }
+    if (!rect || !inWindow || typeof startX !== 'number' || typeof startY !== 'number'
+      || !Number.isFinite(startX) || !Number.isFinite(startY)
+      || startX < 0 || startY < 0 || startX > rect.width || startY > rect.height) return
     const begin = data.begin === true
     if (begin) {
+      if (x !== startX || y !== startY) return
+      suppressFrameMenu.delete(entry)
       if (tracingFrame) clearFrameTrace(tracingFrame)
       tracingFrame = entry
     } else if (tracingFrame !== entry) return
     for (const handler of bodyInputHandlers) {
-      handler.onGesturePreview?.({ startX: rect.left + startX, startY: rect.top + startY, x: rect.left + x, y: rect.top + y }, begin)
+      handler.onGesturePreview?.({ startX: rect.left + startX, startY: rect.top + startY, x: px, y: py }, begin)
     }
     return
   }
@@ -484,7 +502,10 @@ function onWindowMessage(event: MessageEvent) {
     if (!isAllowedForwardedKey(payload)) return
     if (key === 'Escape' && tracingFrame === entry) {
       for (const handler of bodyInputHandlers) {
-        if (handler.onGestureEscape?.()) return
+        if (handler.onGestureEscape?.()) {
+          suppressFrameMenu.add(entry)
+          return
+        }
       }
     }
     for (const inputHandler of bodyInputHandlers) {
@@ -503,12 +524,7 @@ function onWindowMessage(event: MessageEvent) {
     const x = data.x
     const y = data.y
     if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return
-    const { dragX, dragY } = data
-    if (typeof dragX === 'number' && typeof dragY === 'number' && Number.isFinite(dragX) && Number.isFinite(dragY)) {
-      for (const inputHandler of bodyInputHandlers) {
-        if (inputHandler.onGesture?.(dragX, dragY)) return
-      }
-    }
+    if (suppressFrameMenu.delete(entry) && data.fromGesture === true) return
     const selection = typeof data.selection === 'string' ? data.selection.slice(0, MAX_MENU_SELECTION_CHARS) : ''
     const link = parseContextMenuLink(data.link)
     const image = parseContextMenuImage(data.image)

@@ -611,7 +611,6 @@ export function useWorkbenchNavigation({
     window.addEventListener('mouseup', handleMouseUp)
     window.addEventListener('keydown', handleKeyDown)
     const stopBodyInput = registerBodyInputHandler({
-      onGesture: (dx, dy) => !navigationInputBlocked() && onGesture(dx, dy),
       onNavigate: (direction) => onBodyNavigate(direction),
       onKey: (payload) => onBodyKey(payload),
     })
