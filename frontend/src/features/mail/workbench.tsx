@@ -5254,7 +5254,8 @@ export function Workbench({ client }: { client: MailxClient }) {
               scope={JSON.stringify([sourceIdentity, activeMailbox.kind, selectedAccountId, folderId, folderRole, search, effectiveFilter])}
               direction={listDirection}
               reduceMotion={reducedMotion}
-              pending={list.isPending && !listLoadError}
+              pending={treeLoading || (!listLoadError && list.isPending)}
+              hasRows={emails.length > 0}
             >
             <ReaderAddons slots={addons}>{({ verification }) => (
             <EmailList

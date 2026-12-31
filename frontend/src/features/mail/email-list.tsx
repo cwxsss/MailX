@@ -1359,6 +1359,9 @@ function VirtualRows({ swipe, moving, sentView, snoozedView, emails, accounts, s
     paddingEnd: LIST_PADDING,
     overscan: OVERSCAN,
     rangeExtractor,
+    // Paint enough rows for the first frame, before ResizeObserver measures
+    // the newly mounted viewport. The real scroll element takes over on mount.
+    initialRect: { width: 0, height: window.innerHeight },
     // Coming back to a list: start where the user left it.
     initialOffset: initialScrollTop,
   })
