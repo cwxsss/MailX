@@ -75,7 +75,7 @@ MailX automatically sorts incoming Inbox mail entirely on your computer with thr
 
 ### Return to the mail list with mouse gestures
 
-A blue line follows the pointer while you drag with the right mouse button held down. Release when **← Back** appears to return. The line and label disappear when you release the button.
+A blue line follows the pointer while you hold down the right mouse button and drag. In split view, you can drag left from the message body into the list. Release when **← Back** appears to go back. The line and label then disappear.
 
 On Windows, hold the right mouse button in the list or reader, drag left and release to leave a sender or category group. In split view a single gesture leaves the group even after you read several messages, keeping the current message open. In single-pane view, drag left to return to the group list, then left again to leave the group. Drag right to go forward.
 

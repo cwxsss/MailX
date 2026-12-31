@@ -1,3 +1,4 @@
+import { registerBodyInputHandler } from './body-height'
 import { navigationInputBlocked } from './shortcuts'
 
 export type MouseGesture = 'back' | 'forward' | 'previous' | 'next'
@@ -70,13 +71,40 @@ export function createGesturePreview(label: (direction: MouseGesture) => string 
 }
 
 export function listenForMouseGestures(run: (dx: number, dy: number) => boolean, preview?: (trace: GestureTrace | null) => void) {
-  let start: { x: number; y: number } | null = null
+  let start: { x: number; y: number; fromBody?: boolean } | null = null
   let suppressMenu = false
   function reset() {
     preview?.(null)
     start = null
     suppressMenu = false
   }
+  function cancelWithEscape() {
+    reset()
+    // Windows still dispatches contextmenu on release after Escape.
+    suppressMenu = true
+    return true
+  }
+  function keydown(event: KeyboardEvent) {
+    if (!start || event.key !== 'Escape') return reset()
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    cancelWithEscape()
+  }
+  // A press in the sandbox never bubbles to this window. Remember it before
+  // the first move, even if the pointer immediately crosses into the list.
+  const stopBody = registerBodyInputHandler({
+    onGesturePreview(trace, begin) {
+      if (begin && trace) {
+        reset()
+        if (!navigationInputBlocked()) start = { x: trace.startX, y: trace.startY, fromBody: true }
+        return
+      }
+      if (!start?.fromBody) return
+      if (!trace || navigationInputBlocked()) return reset()
+      preview?.(trace)
+    },
+    onGestureEscape: () => !!start?.fromBody && cancelWithEscape(),
+  })
   function move(event: MouseEvent) {
     if (!start) return
     if (event.buttons !== 2 || navigationInputBlocked(event)) return reset()
@@ -113,9 +141,10 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean,
   window.addEventListener('mouseup', up, true)
   window.addEventListener('contextmenu', context, true)
   window.addEventListener('blur', reset)
-  window.addEventListener('keydown', reset, true)
+  window.addEventListener('keydown', keydown, true)
   window.addEventListener('pointercancel', reset, true)
   return () => {
+    stopBody()
     reset()
     document.removeEventListener('mouseleave', reset)
     window.removeEventListener('mousemove', move, true)
@@ -123,7 +152,7 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean,
     window.removeEventListener('mouseup', up, true)
     window.removeEventListener('contextmenu', context, true)
     window.removeEventListener('blur', reset)
-    window.removeEventListener('keydown', reset, true)
+    window.removeEventListener('keydown', keydown, true)
     window.removeEventListener('pointercancel', reset, true)
   }
 }

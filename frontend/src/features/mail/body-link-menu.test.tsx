@@ -453,6 +453,7 @@ describe('body link menu resilience and host script behavior', () => {
       const drag = (type: string, clientX: number) =>
         para.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 2, clientX, clientY: 50 }))
       drag('mousedown', 125)
+      expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-gesture', begin: true, startX: 125, startY: 50 })
       para.dispatchEvent(new win.MouseEvent('mousemove', { bubbles: true, buttons: 2, clientX: 60, clientY: 55 }))
       expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-gesture', startX: 125, startY: 50, x: 60, y: 55 })
       drag('mouseup', 35)
@@ -461,6 +462,15 @@ describe('body link menu resilience and host script behavior', () => {
       expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-context-menu', dragX: -90, dragY: 0 })
       drag('contextmenu', 35)
       expect(posted.pop()?.msg).not.toHaveProperty('dragX')
+
+      // A swipe starting at the very edge can leave before the first move.
+      drag('mousedown', 2)
+      expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-gesture', begin: true, startX: 2 })
+      doc.dispatchEvent(new win.MouseEvent('mouseleave', { buttons: 2 }))
+      expect(posted).toHaveLength(0)
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape' }))
+      expect(posted.pop()?.msg).toEqual({ type: 'mailx:body-gesture', end: true })
+      expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-key', key: 'Escape' })
 
       // 1. Side buttons 3 & 4 do not dismiss on pointerdown, prevent default on mousedown/auxclick/mouseup, and post navigate on mouseup.
       doc.dispatchEvent(new win.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 3 }))

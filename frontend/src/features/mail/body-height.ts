@@ -182,7 +182,8 @@ export type BodyForwardedKeyPayload = {
 }
 
 export type BodyInputHandler = {
-  onGesturePreview?: (trace: GestureTrace | null) => void
+  onGesturePreview?: (trace: GestureTrace | null, begin?: boolean) => void
+  onGestureEscape?: () => boolean
   onGesture?: (dx: number, dy: number) => boolean
   onNavigate?: (direction: BodyNavigationDirection) => void
   onKey?: (payload: BodyForwardedKeyPayload) => void
@@ -444,10 +445,13 @@ function onWindowMessage(event: MessageEvent) {
     const rect = entry.gestureRect?.()
     if (!rect || startX < 0 || startY < 0 || startX > rect.width || startY > rect.height
       || x < 0 || y < 0 || x > rect.width || y > rect.height) return
-    if (tracingFrame && tracingFrame !== entry) clearFrameTrace(tracingFrame)
-    tracingFrame = entry
+    const begin = data.begin === true
+    if (begin) {
+      if (tracingFrame) clearFrameTrace(tracingFrame)
+      tracingFrame = entry
+    } else if (tracingFrame !== entry) return
     for (const handler of bodyInputHandlers) {
-      handler.onGesturePreview?.({ startX: rect.left + startX, startY: rect.top + startY, x: rect.left + x, y: rect.top + y })
+      handler.onGesturePreview?.({ startX: rect.left + startX, startY: rect.top + startY, x: rect.left + x, y: rect.top + y }, begin)
     }
     return
   }
@@ -478,6 +482,11 @@ function onWindowMessage(event: MessageEvent) {
       ctrlKey: data.ctrlKey === true,
     }
     if (!isAllowedForwardedKey(payload)) return
+    if (key === 'Escape' && tracingFrame === entry) {
+      for (const handler of bodyInputHandlers) {
+        if (handler.onGestureEscape?.()) return
+      }
+    }
     for (const inputHandler of bodyInputHandlers) {
       inputHandler.onKey?.(payload)
     }

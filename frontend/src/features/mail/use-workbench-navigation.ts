@@ -598,14 +598,7 @@ export function useWorkbenchNavigation({
   useLayoutEffect(() => {
     if (!gestures || blocked) return
     const preview = createGesturePreview((direction) => previewLabel(direction))
-    const stopGestures = listenForMouseGestures((dx, dy) => onGesture(dx, dy), preview)
-    const stopBody = registerBodyInputHandler({
-      onGesturePreview: (trace) => preview(trace && !navigationInputBlocked() ? trace : null),
-    })
-    return () => {
-      stopGestures()
-      stopBody()
-    }
+    return listenForMouseGestures((dx, dy) => onGesture(dx, dy), preview)
   }, [gestures, blocked])
 
   useLayoutEffect(() => {

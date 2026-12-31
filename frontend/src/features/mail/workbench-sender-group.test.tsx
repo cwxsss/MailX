@@ -542,6 +542,8 @@ describe('subject rows in a sender rule', () => {
       correspondentAddresses: [alice.address],
       groupConversations: true,
     }))
+    // The contact query can start before the new list mounts.
+    await waitFor(() => expect(rows()).toHaveLength(2))
     fireEvent.contextMenu(rows()[0])
     await userEvent.click(await screen.findByRole('menuitem', { name: '改为按主题分别聚合' }))
     await waitFor(() =>

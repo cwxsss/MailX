@@ -153,6 +153,77 @@ describe('workbench mouse and keyboard navigation', () => {
     await screen.findByRole('heading', { level: 2, name: '主题 b1' })
   })
 
+  it('keeps one trail from an isolated body across the list and goes back only on release', async () => {
+    await setup()
+    await enterContact()
+    const row = rowFor('主题 a1')
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+    const stop = registerBodyHeightListener(frame.contentWindow!, {
+      gestureRect: () => new DOMRect(400, 100, 300, 200),
+    })
+    const trace = (x: number, begin = false) => act(() => {
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'null', source: frame.contentWindow,
+        data: { type: 'mailx:body-gesture', begin, startX: 25, startY: 50, x, y: 50 },
+      }))
+    })
+    try {
+      trace(25, true)
+      trace(10)
+      expect(document.querySelector('.mail-gesture polyline')).toHaveAttribute('points', '425,150 410,150')
+      fireEvent.mouseMove(row, { buttons: 2, clientX: 350, clientY: 150 })
+      expect(document.querySelector('.mail-gesture polyline')).toHaveAttribute('points', '425,150 410,150 350,150')
+      expect(document.querySelector('.mail-gesture > div')).toHaveTextContent('← 返回')
+      expect(screen.getByRole('button', { name: '返回收件箱' })).toBeInTheDocument()
+      expect(fireEvent.mouseUp(row, { button: 2, clientX: 330, clientY: 150 })).toBe(false)
+      expect(document.querySelector('.mail-gesture')).toBeNull()
+      // The list can be temporarily unmounted as the group closes.
+      expect(fireEvent.contextMenu(document.body, { button: 2 })).toBe(false)
+      await waitFor(() => expect(rowFor('主题 b1')).toBeInTheDocument())
+      expect(screen.queryByRole('menu')).toBeNull()
+    } finally {
+      stop()
+      frame.remove()
+    }
+  })
+
+  it('cancels a cross-pane swipe without letting Escape leave the group or a late move revive it', async () => {
+    await setup()
+    await enterContact()
+    const row = rowFor('主题 a1')
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+    const stop = registerBodyHeightListener(frame.contentWindow!, {
+      gestureRect: () => new DOMRect(400, 100, 300, 200),
+    })
+    const message = (data: object) => act(() => {
+      window.dispatchEvent(new MessageEvent('message', { origin: 'null', source: frame.contentWindow, data }))
+    })
+    const start = { type: 'mailx:body-gesture', startX: 2, startY: 50, x: 2, y: 50 }
+    try {
+      for (const [cancel, escaped] of [
+        [() => message({ type: 'mailx:body-key', key: 'Escape' }), true],
+        [() => fireEvent.keyDown(row, { key: 'Escape' }), true],
+        [() => fireEvent.blur(window), false],
+        [() => message({ type: 'mailx:body-gesture', end: true }), false],
+      ] as const) {
+        message({ ...start, begin: true })
+        fireEvent.mouseMove(row, { buttons: 2, clientX: 320, clientY: 150 })
+        expect(document.querySelector('.mail-gesture')).toHaveTextContent('← 返回')
+        cancel()
+        message({ ...start, x: 100 })
+        expect(document.querySelector('.mail-gesture')).toBeNull()
+        expect(fireEvent.mouseUp(row, { button: 2, clientX: 320, clientY: 150 })).toBe(true)
+        if (escaped) expect(fireEvent.contextMenu(row, { button: 2 })).toBe(false)
+        expect(screen.getByRole('button', { name: '返回收件箱' })).toBeInTheDocument()
+      }
+    } finally {
+      stop()
+      frame.remove()
+    }
+  })
+
   it('accepts only a registered body frame and falls back to its menu for small drags', async () => {
     await setup()
     await enterContact()
