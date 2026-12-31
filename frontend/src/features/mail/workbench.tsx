@@ -31,6 +31,7 @@ import { clientFailureCode, type MailxClient } from '@/lib/mailx-client'
 import { composeKeys, contactKeys, identityKeys, mailKeys, markMailStaleAfterSync, rereadMailAfterSync, tagKeys } from '@/lib/query-client'
 import { beginSettingsResync } from '@/lib/settings-cache'
 import { usePrefersReducedMotion } from '@/hooks/use-reduced-motion'
+import { GroupListPane } from './group-list-pane'
 import type { SwipeReaderAction } from './inbox-swipe'
 import { EmailList, type ListFilter, type RevealRequest } from './email-list'
 import { escapeBelongsToSomethingElse } from './use-close-on-escape'
@@ -212,6 +213,7 @@ function readerFoldWidth(share: number, groupWidth: number) {
   return Math.round(Math.min(Math.max(share / 100 * groupWidth, min), max))
 }
 const PAGE_SIZE = 100
+const GROUP_CACHE_MS = 10_000
 /** The core's limit on kept ids (`MAX_KEEP_IDS`); the oldest drop out first. */
 const MAX_KEPT = 500
 /** Where the window starts unless the settings say the Now page; see `startupApplied`. */
@@ -402,8 +404,8 @@ export function Workbench({ client }: { client: MailxClient }) {
   const [splitCategoryTab, setSplitCategoryTab] = useState<SplitInboxTabValue>('personal')
   const [categoryDialog, setCategoryDialog] = useState<{ mode: 'create' } | { mode: 'edit'; category: MailCategoryDef } | null>(null)
   const [deleteCategoryTarget, setDeleteCategoryTarget] = useState<MailCategoryDef | null>(null)
-  // Which way the list slides on a base <-> category <-> contact switch; null for any other change.
-  const [slide, setSlide] = useState<'forward' | 'back' | null>(null)
+  // Group entry can gently brighten the rows. Return restores the prior viewport immediately.
+  const [listDirection, setListDirection] = useState<'forward' | 'back' | null>(null)
   // Scroll offset of the base list and category sub-view for step-by-step restoration.
   const liveScroll = useRef(0)
   const savedScroll = useRef(0)
@@ -696,7 +698,7 @@ export function Workbench({ client }: { client: MailxClient }) {
     setContextAnchorStack([])
     if (options?.preserveCategoryView) savedInboxScroll.current = 0
     else setCategoryView(null)
-    setSlide(null)
+    setListDirection(null)
     liveScroll.current = 0
     setRestoreScroll(0)
     const switchingSource = next.kind === 'archived' && mailbox.kind === 'archived' && next.source !== mailbox.source
@@ -1151,59 +1153,39 @@ export function Workbench({ client }: { client: MailxClient }) {
   const splitInboxActive = inboxView && !showingCategoryList && splitInboxSetting && !hasActiveSearch && !listPriorityFilter
   const splitInboxScopeActive = inboxList && !showingCategoryList && splitInboxSetting && !hasActiveSearch && !listPriorityFilter
   const activeSearchCategory = search.category ?? null
-  const contactViewAddresses = useMemo(() => {
-    if (!contactView || contactView.senderName || contactView.subject || contactView.folderGroup) return null
-    const lower = contactView.address.trim().toLowerCase()
+  const contactAddresses = useCallback((address: string) => {
+    const lower = address.trim().toLowerCase()
     const saved = (contactsQuery.data ?? []).find((contact) => contact.emails.some((email) => email.address.trim().toLowerCase() === lower))
-    const addresses = saved ? saved.emails.map((email) => email.address) : [contactView.address]
-    const unique = [...new Set(addresses.map((item) => item.trim().toLowerCase()).filter(Boolean))]
-    return unique.slice(0, 32)
-  }, [contactView, contactsQuery.data])
+    const addresses = saved ? saved.emails.map((email) => email.address) : [address]
+    return [...new Set(addresses.map((item) => item.trim().toLowerCase()).filter(Boolean))].slice(0, 32)
+  }, [contactsQuery.data])
   const groupConversations = conversationMode === 'listAndReader'
   const autoGroupSenders = settingsQuery.data?.settings.mail.autoGroupSenders ?? false
   const resurfaceOverdueWatchInInbox = settingsQuery.data?.settings.mail.resurfaceOverdueWatchInInbox ?? true
-  const underlyingListQuery = useMemo(() => contactView && !contactView.subject && !contactView.folderGroup ? (
-    contactView.senderName
-      ? emailQuery({
-          fromAddress: contactView.address,
-          fromSenderName: contactView.senderName,
-          accountIds: narrowAccountIds(workspaceAccountIds, contactView.accountId),
-          archive: 'include',
-          snooze: 'include',
-          setAside: 'include',
-          blocked: 'include',
-          excludeFolderRoles: CONTACT_EXCLUDED_ROLES,
-          unread: effectiveFilter === 'unread' || searchUnread ? true : null,
-          starred: searchStarred ? true : null,
-          hasAttachment: searchHasAttachment,
-          ...(underlyingPriorityFilter ? { priority: true } : {}),
-          text: queryText || null,
-          ...searchFieldParams,
-          receivedAfter,
-          receivedBefore,
-          groupConversations,
-          limit: PAGE_SIZE,
-        })
-      : emailQuery({
-          correspondentAddresses: contactViewAddresses ?? [contactView.address],
-          accountIds: narrowAccountIds(workspaceAccountIds, contactView.accountId),
-          archive: 'include',
-          snooze: 'include',
-          setAside: 'include',
-          blocked: 'include',
-          excludeFolderRoles: CONTACT_EXCLUDED_ROLES,
-          unread: effectiveFilter === 'unread' || searchUnread ? true : null,
-          starred: searchStarred ? true : null,
-          hasAttachment: searchHasAttachment,
-          ...(underlyingPriorityFilter ? { priority: true } : {}),
-          text: queryText || null,
-          ...searchFieldParams,
-          receivedAfter,
-          receivedBefore,
-          groupConversations,
-          limit: PAGE_SIZE,
-        })
-  ) : blockedView ? emailQuery({
+  // Hover and navigation must agree on aliases, account scope and filters.
+  const contactListQuery = useCallback((target: Pick<ContactView, 'address' | 'senderName' | 'accountId'>) => emailQuery({
+    ...(target.senderName
+      ? { fromAddress: target.address, fromSenderName: target.senderName }
+      : { correspondentAddresses: contactAddresses(target.address) }),
+    accountIds: narrowAccountIds(workspaceAccountIds, target.accountId),
+    archive: 'include',
+    snooze: 'include',
+    setAside: 'include',
+    blocked: 'include',
+    excludeFolderRoles: CONTACT_EXCLUDED_ROLES,
+    unread: effectiveFilter === 'unread' || searchUnread ? true : null,
+    starred: searchStarred ? true : null,
+    hasAttachment: searchHasAttachment,
+    ...(underlyingPriorityFilter ? { priority: true } : {}),
+    text: queryText || null,
+    ...searchFieldParams,
+    receivedAfter,
+    receivedBefore,
+    groupConversations,
+    limit: PAGE_SIZE,
+  }), [contactAddresses, workspaceAccountIds, effectiveFilter, searchUnread, searchStarred, searchHasAttachment, underlyingPriorityFilter, queryText, searchFieldParams, receivedAfter, receivedBefore, groupConversations])
+  const underlyingListQuery = useMemo(() => contactView && !contactView.subject && !contactView.folderGroup
+    ? contactListQuery(contactView) : blockedView ? emailQuery({
     accountIds: narrowAccountIds(workspaceAccountIds, selectedAccountId),
     archive: 'include',
     snooze: 'include',
@@ -1271,7 +1253,7 @@ export function Workbench({ client }: { client: MailxClient }) {
       exactSubject: contactView.subject,
     } : {}),
     limit: PAGE_SIZE,
-  }), [contactView, contactViewAddresses, blockedView, tagView, activeTagId, activeSearchTagIds, folderId, folderRole, archivedView, serverArchive, serverAccountIds, snoozedView, setAsideView, reminderFilter, unreadView, starredView, inboxView, groupSenders, autoGroupSenders, showingCategoryList, focusedInboxActive, splitInboxScopeActive, activeSplitCategoryTab, activeSearchCategory, resurfaceOverdueWatchInInbox, selectedAccountId, effectiveFilter, underlyingPriorityFilter, queryText, searchFieldParams, searchHasAttachment, searchUnread, searchStarred, hasActiveSearch, receivedAfter, receivedBefore, workspaceAccountIds, groupConversations])
+  }), [contactView, contactListQuery, blockedView, tagView, activeTagId, activeSearchTagIds, folderId, folderRole, archivedView, serverArchive, serverAccountIds, snoozedView, setAsideView, reminderFilter, unreadView, starredView, inboxView, groupSenders, autoGroupSenders, showingCategoryList, focusedInboxActive, splitInboxScopeActive, activeSplitCategoryTab, activeSearchCategory, resurfaceOverdueWatchInInbox, selectedAccountId, effectiveFilter, underlyingPriorityFilter, queryText, searchFieldParams, searchHasAttachment, searchUnread, searchStarred, hasActiveSearch, receivedAfter, receivedBefore, workspaceAccountIds, groupConversations])
   const globalListQuery = useMemo(() => emailQuery({
     accountIds: profileAccountIds,
     archive: 'include',
@@ -1332,6 +1314,8 @@ export function Workbench({ client }: { client: MailxClient }) {
 
   const list = useInfiniteQuery({
     queryKey: listKey,
+    // Reuse a warm group immediately; revisit older pages in the background.
+    staleTime: contactView || showingCategoryList ? GROUP_CACHE_MS : Infinity,
     queryFn: ({ pageParam }) => client.listEmails({ ...listQuery, keepIds: keptRef.current.view === viewKey ? keptRef.current.ids : NO_IDS, cursor: pageParam }),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
@@ -1556,6 +1540,36 @@ export function Workbench({ client }: { client: MailxClient }) {
   const requestPreviews = useCallback((ids: string[]) => { void client.requestPreviews(ids).catch(() => undefined) }, [client])
   const warmBody = useCallback((id: string) => { void client.warmBodySession(id).catch(() => undefined) }, [client])
   const prefetchEmail = usePrefetchEmail(client, accounts, currentSyncStates)
+  const prefetchRow = useCallback((email: EmailSummary) => {
+    const group = email.senderGroup
+    const category = email.categoryGroup?.category
+    if (!group && !category) return prefetchEmail(email)
+    if (transport === 'http' || !groupSenders || selecting || list.isPlaceholderData) return
+    let query: EmailListQuery
+    if (group) {
+      const address = group.address.trim()
+      if (!address) return
+      const senderName = group.senderName?.trim() || null
+      if (group.subject || customFolder) {
+        query = {
+          ...listQuery, autoGroupSenders: undefined, includeOverdueWatches: undefined,
+          groupSenders: false, fromAddress: address, fromSenderName: senderName,
+          exactSubject: group.subject, groupConversations: !group.subject && groupConversations,
+        }
+      } else {
+        query = contactListQuery({ address, senderName, accountId: selectedAccountId })
+      }
+    } else {
+      if (!category || category === 'personal' || splitInboxSetting) return
+      query = { ...listQuery, includeOverdueWatches: undefined, priority: undefined, focusedInbox: false, category }
+    }
+    void queryClient.prefetchInfiniteQuery({
+      queryKey: mailKeys.emails(sourceIdentity, query),
+      initialPageParam: null as string | null,
+      queryFn: ({ pageParam }) => client.listEmails({ ...query, cursor: pageParam }),
+      staleTime: GROUP_CACHE_MS,
+    })
+  }, [prefetchEmail, groupSenders, selecting, list.isPlaceholderData, customFolder, listQuery, groupConversations, contactListQuery, selectedAccountId, splitInboxSetting, queryClient, sourceIdentity, client])
   // The mail is "opened" once its detail is on screen; a mail the user only
   // moved past stays unread.
   useMarkOpenedAsRead(
@@ -2759,17 +2773,17 @@ export function Workbench({ client }: { client: MailxClient }) {
     setRestoreScroll(0)
     setFilter((current) => current === 'priority' ? 'all' : current)
     setCategoryView(category)
-    setSlide('forward')
-    if (previewEmail && !singlePane && !readerCollapsed && !inlineShown) {
+    setListDirection('forward')
+    if (previewEmail && !singlePane && !readerCollapsed && !inlineShown && opened?.id !== previewEmail.id) {
       openRef.current(previewEmail, undefined, { previewOnly: true })
     }
-  }, [inlineShown, readerCollapsed, singlePane, splitInboxSetting])
+  }, [inlineShown, opened?.id, readerCollapsed, singlePane, splitInboxSetting])
   const leaveCategoryView = useCallback(() => {
     setRestoreScroll(savedInboxScroll.current)
     setCategoryView(null)
-    setSlide('back')
+    setListDirection('back')
   }, [])
-  // Into the contact view: remember where the list was, then slide to the sender's mail.
+  // Remember the original viewport so Back can restore it without scrolling.
   const openScopedContactView = useCallback((target: {
     folderGroup?: boolean
     subject?: string | null
@@ -2798,7 +2812,7 @@ export function Workbench({ client }: { client: MailxClient }) {
       name: target.name?.trim() || null,
       accountId: target.accountId !== undefined ? target.accountId : (globalSearchActive ? null : selectedAccountId),
     })
-    setSlide('forward')
+    setListDirection('forward')
   }, [contact, globalSearchActive, selectedAccountId])
   const openContactView = useCallback((person: MailAddress) => {
     const address = person.address.trim()
@@ -2851,9 +2865,12 @@ export function Workbench({ client }: { client: MailxClient }) {
     })
     if (!singlePane && !readerCollapsed && !inlineShown) {
       pendingKeptIdRef.current = email.id
+      // Reopening the same reader creates a fresh thread session and resets
+      // expanded cards, iframe heights and scroll position.
+      if (opened?.id === email.id && opened.accountId === email.accountId && !opened.previewOnly) return
       openRef.current(email, undefined, { skipKeepListed: true })
     }
-  }, [customFolder, inlineShown, openScopedContactView, readerCollapsed, singlePane])
+  }, [opened, customFolder, inlineShown, openScopedContactView, readerCollapsed, singlePane])
   const viewContact = useCallback((email: EmailSummary) => {
     setContactReturnTarget(null)
     if (email.senderGroup) {
@@ -2884,7 +2901,7 @@ export function Workbench({ client }: { client: MailxClient }) {
     contactOpenSeq.current += 1
     setRestoreScroll(savedScroll.current)
     setContact(null)
-    setSlide('back')
+    setListDirection('back')
     if (contactReturnTarget) {
       setContactReturnTarget(null)
       setMailbox({ kind: 'contacts' })
@@ -3069,7 +3086,7 @@ export function Workbench({ client }: { client: MailxClient }) {
       if (!trimmed) return
       if (contact) {
         setContact(null)
-        setSlide(null)
+        setListDirection(null)
         savedScroll.current = 0
         setRestoreScroll(0)
       }
@@ -3695,9 +3712,9 @@ export function Workbench({ client }: { client: MailxClient }) {
     ) {
       const fromDepth = subviewDepth(from)
       const targetDepth = subviewDepth(target)
-      setSlide(targetDepth < fromDepth ? 'back' : targetDepth > fromDepth ? 'forward' : direction)
+      setListDirection(targetDepth < fromDepth ? 'back' : targetDepth > fromDepth ? 'forward' : direction)
     } else if (mailboxChanged) {
-      setSlide(null)
+      setListDirection(null)
     }
     if (contextChanged && (!target.contact || target.contact.subject)) {
       liveScroll.current = target.listScrollTop
@@ -4026,7 +4043,7 @@ export function Workbench({ client }: { client: MailxClient }) {
             name: person.name?.trim() || null,
             accountId: mailView ? selectedAccountId : null,
           })
-          setSlide('forward')
+          setListDirection('forward')
           if (oneAtATime) closeReader()
         }}
       />
@@ -5020,7 +5037,7 @@ export function Workbench({ client }: { client: MailxClient }) {
             setCategoryView(null)
             if (next.scope === 'all' && contact) {
               setContact(null)
-              setSlide(null)
+              setListDirection(null)
             }
             if (oneAtATime) setOpened(null)
             setSearch(next)
@@ -5030,7 +5047,7 @@ export function Workbench({ client }: { client: MailxClient }) {
             setCategoryView(null)
             if (next.scope === 'all' && contact) {
               setContact(null)
-              setSlide(null)
+              setListDirection(null)
             }
             setSearch(next)
             openEmail(email, undefined, { preferEntry: true })
@@ -5232,12 +5249,12 @@ export function Workbench({ client }: { client: MailxClient }) {
                 onSelect={(id) => { leaveInlineFor(); setOutboxChoice(id); if (readerCollapsed) setReaderCollapsed(false) }}
               />
             ) : (
-            // The whole pane content slides as one piece on a base <-> category <-> contact switch; the
-            // key replays it per view. Never the virtual rows themselves.
-            <div
-              key={contactView ? `contact:${contactView.address.toLowerCase()}:${contactView.senderName?.toLowerCase() ?? ''}:${contactView.subject ?? ''}:${contactView.folderGroup ? 'folder' : ''}` : activeCategoryView ? `category:${activeCategoryView}` : 'base'}
-              data-slot="list-pane"
-              className={cn('h-full min-h-0', slide && !reducedMotion && listSlideClass(slide))}
+            <GroupListPane
+              pane={contactView ? `contact:${contactView.address.toLowerCase()}:${contactView.senderName?.toLowerCase() ?? ''}:${contactView.subject ?? ''}:${contactView.folderGroup ? 'folder' : ''}` : activeCategoryView ? `category:${activeCategoryView}` : 'base'}
+              scope={JSON.stringify([sourceIdentity, activeMailbox.kind, selectedAccountId, folderId, folderRole, search, effectiveFilter])}
+              direction={listDirection}
+              reduceMotion={reducedMotion}
+              pending={list.isPending && !listLoadError}
             >
             <ReaderAddons slots={addons}>{({ verification }) => (
             <EmailList
@@ -5245,7 +5262,7 @@ export function Workbench({ client }: { client: MailxClient }) {
               verification={verification ?? undefined}
               onRequestPreviews={requestPreviews}
               onWarmBody={warmBody}
-              onPrefetchEmail={prefetchEmail}
+              onPrefetchEmail={prefetchRow}
               title={globalSearchActive ? t('mail:allMail') : contactView ? contactView.name ?? contactView.address : activeCategoryView ? categoryLabel(activeCategoryView) : baseTitle}
               account={globalSearchActive
                 ? (activeProfile ? { displayName: activeProfile.name, emailAddress: activeProfile.name, color: activeProfile.color } : null)
@@ -5523,7 +5540,7 @@ export function Workbench({ client }: { client: MailxClient }) {
                 onSwitch: () => {
                   if (contact) {
                     setContact(null)
-                    setSlide(null)
+                    setListDirection(null)
                   }
                   setCategoryView(null)
                   setSearch((current) => ({ ...current, scope: 'all' }))
@@ -5719,7 +5736,7 @@ export function Workbench({ client }: { client: MailxClient }) {
               })()}
             />
             )}</ReaderAddons>
-            </div>
+            </GroupListPane>
             )}
           </ResizablePanel>
           <ResizableHandle
@@ -6143,13 +6160,5 @@ export function Workbench({ client }: { client: MailxClient }) {
       )}
       </AssistantChatProvider>
     </>
-  )
-}
-
-/** Entering a contact slides the list in from the right, coming back from the left. */
-function listSlideClass(slide: 'forward' | 'back') {
-  return cn(
-    'animate-in fade-in-0 duration-200 ease-out',
-    slide === 'forward' ? 'slide-in-from-right-6' : 'slide-in-from-left-6',
   )
 }

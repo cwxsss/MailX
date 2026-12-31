@@ -27,8 +27,19 @@ function pendingFirstPages(client: QueryClient, flag: Flag) {
   return client.getQueryCache().findAll({
     queryKey: mailKeys.emailLists(),
     fetchStatus: 'fetching',
-    predicate: ({ state }) => state.data === undefined,
+    predicate: ({ state }) => !state.fetchMeta?.fetchMore,
   })
+}
+
+// Stop stale background refreshes before patching a cached list. Cancelling
+// afterwards would restore the pre-fetch snapshot and undo the optimistic dot.
+// Keep first loads running until settlement and never interrupt pagination.
+function prepareReadChange(client: QueryClient, flag: Flag) {
+  const pages = pendingFirstPages(client, flag)
+  for (const query of pages) {
+    if (query.state.data !== undefined) void client.cancelQueries({ queryKey: query.queryKey, exact: true })
+  }
+  return pages
 }
 
 function refreshReadCounts(client: QueryClient, flag: Flag, initialPages: ReturnType<typeof pendingFirstPages>) {
@@ -206,7 +217,7 @@ export function useMessageFlags(client: MailxClient) {
     const field = FIELD[flag]
     const before = email[field]
     if (before === wanted) return
-    const initialPages = pendingFirstPages(queryClient, flag)
+    const initialPages = prepareReadChange(queryClient, flag)
     patchEverywhere(queryClient, email.id, (item) => ({ ...item, [field]: wanted, pendingChanges: true }))
     try {
       const outcome = await client.setFlag(email.id, flag, wanted)
@@ -236,7 +247,7 @@ export function useMessageFlags(client: MailxClient) {
     const targets = items.filter((item) => !item.localOnly).slice(0, SELECTION_LIMIT)
     const left = items.filter((item) => !item.localOnly).slice(SELECTION_LIMIT).map((item) => item.id)
     const changing = targets.filter((item) => item[field] !== wanted)
-    const initialPages = pendingFirstPages(queryClient, flag)
+    const initialPages = prepareReadChange(queryClient, flag)
     const applyPatch: SummaryPatch = (row) => ({ ...row, [field]: wanted, pendingChanges: true })
     patchManyEverywhere(queryClient, new Map(changing.map((item) => [item.id, applyPatch])))
     const before = new Map(changing.map((item) => [item.id, item[field]]))

@@ -1718,6 +1718,7 @@ function VirtualRows({ swipe, moving, sentView, snoozedView, emails, accounts, s
       >
         <ContextMenuPrimitive.Trigger
           ref={listRef}
+          data-slot="email-rows"
           role="list"
           aria-label={t('mail:messageList')}
           aria-busy={stale || undefined}

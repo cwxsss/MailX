@@ -205,17 +205,19 @@ describe('the contact view', () => {
   })
 })
 
-describe('the slide between a list and a contact', () => {
+describe('switching between a list and a contact', () => {
   const pane = () => document.querySelector('[data-slot="list-pane"]')!
 
-  it('slides in from the right on the way in and from the left on the way out', async () => {
+  it('keeps the pane stationary on entry and returns without replaying an animation', async () => {
     await setup()
     expect(pane().className).not.toContain('animate-in')
     await enterContact()
-    expect(pane()).toHaveClass('animate-in', 'fade-in-0', 'duration-200', 'slide-in-from-right-6')
+    expect(pane().className).not.toMatch(/slide-in|fade-in-0/)
+    expect(pane()).toHaveAttribute('data-group-enter')
     await userEvent.click(screen.getByRole('button', { name: '返回收件箱' }))
     await waitFor(() => expect(rows()).toHaveLength(4))
-    expect(pane()).toHaveClass('animate-in', 'slide-in-from-left-6')
+    expect(pane().className).not.toMatch(/slide-in|fade-in-0/)
+    expect(pane()).not.toHaveAttribute('data-group-enter')
   })
 
   it('does not slide for an ordinary mailbox switch', async () => {
@@ -233,6 +235,7 @@ describe('the slide between a list and a contact', () => {
     await enterContact()
     expect(pane().className).not.toContain('animate-in')
     expect(pane().className).not.toContain('slide-in')
+    expect(pane()).not.toHaveAttribute('data-group-enter')
   })
 })
 

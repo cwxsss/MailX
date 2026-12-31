@@ -73,6 +73,52 @@ const lastQuery = (client: Awaited<ReturnType<typeof setup>>['client']) => clien
 afterEach(() => vi.restoreAllMocks())
 
 describe('grouped sender rows', () => {
+  it('keeps the same conversation viewport and reading position on group re-entry', async () => {
+    const source = items.map((row) => ({ ...row, isRead: true }))
+    const { client } = await setup(source)
+    client.getConversation.mockResolvedValue({ messages: [source[2], source[0]], possiblyIncomplete: false })
+    await userEvent.click(groupRow())
+    const thread = await screen.findByRole('group', { name: '这段对话里的邮件' })
+    await userEvent.click(screen.getByRole('button', { name: '返回收件箱' }))
+    await waitFor(() => expect(groupRow()).toBeDefined())
+    const viewport = thread.parentElement!
+    viewport.scrollTop = 185
+    await userEvent.click(groupRow())
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    expect(screen.getByRole('group', { name: '这段对话里的邮件' }).parentElement).toBe(viewport)
+    expect(viewport.scrollTop).toBe(185)
+  })
+
+  it('prefetches the group on hover without reading it, then reuses the page on click', async () => {
+    const { client } = await setup()
+    const requests = () => client.listEmails.mock.calls.filter(([query]) => query.correspondentAddresses?.includes(alice.address))
+    await userEvent.hover(groupRow())
+    await waitFor(() => expect(requests()).toHaveLength(1))
+    expect(client.setFlag).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '返回收件箱' })).toBeNull()
+    await userEvent.click(groupRow())
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    expect(requests()).toHaveLength(1)
+  })
+
+  it('keeps a non-interactive previous frame while the first page is pending', async () => {
+    const { client } = await setup()
+    let release!: () => void
+    const wait = new Promise<void>((resolve) => { release = resolve })
+    client.listEmails.mockImplementation(async (query) => {
+      if (query.correspondentAddresses?.length) await wait
+      return page(listRows(query))
+    })
+    const previous = groupRow()
+    fireEvent.click(previous)
+    expect(previous).toBeInTheDocument()
+    expect(previous.closest('[inert]')).not.toBeNull()
+    release()
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    expect(previous).not.toBeInTheDocument()
+    expect(rows()[0].closest('[inert]')).toBeNull()
+  })
+
   it.each(['before', 'after'])('clears only the opened dot when the first contact page arrives %s the local read settles', async (order) => {
     const source = [...items]
     const { client } = await setup(source)

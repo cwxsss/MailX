@@ -72,6 +72,22 @@ describe('body connection warm-up on hover', () => {
     expect(warm).toHaveBeenCalledExactlyOnceWith('missing')
   })
 
+  it('only prefetches the last hovered group after 80 ms and never warms a body session', () => {
+    const warm = vi.fn()
+    const prefetch = vi.fn()
+    const { result } = renderHook(() => useBodyWarmup(warm, prefetch))
+    const group = { ...row('first'), senderGroup: { address: 'first@example.com', total: 3, unread: 1 } }
+    const next = { ...group, id: 'second' }
+    act(() => { result.current.hover(group) })
+    act(() => { vi.advanceTimersByTime(60) })
+    act(() => { result.current.hover(next) })
+    act(() => { vi.advanceTimersByTime(79) })
+    expect(prefetch).not.toHaveBeenCalled()
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(prefetch).toHaveBeenCalledExactlyOnceWith(next)
+    expect(warm).not.toHaveBeenCalled()
+  })
+
   it('keeps stable handlers across renders and stops on unmount', () => {
     const warm = vi.fn()
     const { result, rerender, unmount } = renderHook(({ handler }) => useBodyWarmup(handler), { initialProps: { handler: warm } })

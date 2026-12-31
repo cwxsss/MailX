@@ -49,6 +49,23 @@ function setup(initial: EmailSummary = email(), configure?: (client: ReturnType<
 afterEach(() => vi.useRealTimers())
 
 describe('read and starred changes', () => {
+  it('keeps a read change when an older hover refresh of a cached page finishes late', async () => {
+    const { hook, queryClient, listed } = setup()
+    const snapshot = queryClient.getQueryData<InfiniteData<EmailPage>>(KEY)!
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const refresh = queryClient.prefetchQuery({
+      queryKey: KEY,
+      staleTime: 0,
+      queryFn: async () => { await gate; return snapshot },
+    })
+    expect(queryClient.getQueryState(KEY)?.fetchStatus).toBe('fetching')
+    await act(async () => { await hook.result.current.setFlag(listed(), 'read', true) })
+    release()
+    await refresh
+    expect(listed().isRead).toBe(true)
+  })
+
   it('keeps the sender recount pending across a later star change after a batch read', async () => {
     const first = email()
     const { hook, queryClient, listed } = setup(first)

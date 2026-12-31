@@ -3,6 +3,7 @@ import type { EmailSummary } from '@/generated/accounts'
 
 /** How long the pointer rests on a row before opening it is prepared for. */
 export const BODY_WARMUP_HOVER_MS = 150
+export const GROUP_PREFETCH_HOVER_MS = 80
 
 /** Whether opening this row would first have to download its body. */
 export function needsBodyDownload(email: EmailSummary) {
@@ -28,12 +29,13 @@ export function useBodyWarmup(
   const hover = useCallback((email: EmailSummary | undefined) => {
     clearTimeout(timer.current)
     if (!email) return
-    const warmable = needsBodyDownload(email)
+    const group = Boolean(email.senderGroup || email.categoryGroup)
+    const warmable = !group && needsBodyDownload(email)
     if (!warmable && !latest.current.prefetch) return
     timer.current = setTimeout(() => {
       latest.current.prefetch?.(email)
       if (warmable) latest.current.warm?.(email.id)
-    }, BODY_WARMUP_HOVER_MS)
+    }, group ? GROUP_PREFETCH_HOVER_MS : BODY_WARMUP_HOVER_MS)
   }, [])
   const leave = useCallback(() => { clearTimeout(timer.current) }, [])
   return useMemo(() => ({ hover, leave }), [hover, leave])

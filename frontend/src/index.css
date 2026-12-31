@@ -300,6 +300,18 @@ html[data-translucent]:not([data-opaque-canvas]).dark .app-canvas {
   padding-top: 0.875rem;
 }
 
+/* Brighten only the incoming rows. Translating the pane creates a horizontal scrollbar. */
+@keyframes mail-group-enter {
+  from { opacity: 0.9; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-group-enter] [data-slot="email-rows"] {
+    animation: mail-group-enter 80ms ease-out;
+  }
+}
+
 /* A setting located from search flashes once so the eye lands on the right row. */
 @keyframes settings-anchor-flash {
   0% {
