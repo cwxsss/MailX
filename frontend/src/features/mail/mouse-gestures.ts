@@ -1,6 +1,7 @@
 import { navigationInputBlocked } from './shortcuts'
 
 export type MouseGesture = 'back' | 'forward' | 'previous' | 'next'
+export type GestureTrace = { startX: number; startY: number; x: number; y: number }
 
 // CSS pixels. Leave short drags and ambiguous diagonals to the context menu.
 export function mouseGesture(dx: number, dy: number): MouseGesture | null {
@@ -17,12 +18,69 @@ function eligible(event: MouseEvent) {
     && !navigationInputBlocked(event)
 }
 
-export function listenForMouseGestures(run: (dx: number, dy: number) => boolean) {
+// Only the transient overlay changes on mousemove. Do not re-render the list
+// or the reader, and never intercept the mouseup that completes the gesture.
+export function createGesturePreview(label: (direction: MouseGesture) => string | null) {
+  const ns = 'http://www.w3.org/2000/svg'
+  let overlay: HTMLDivElement | undefined
+  let line: SVGPolylineElement
+  let badge: HTMLDivElement
+  let points: string[] = []
+  function clear() {
+    if (!overlay) return
+    overlay.remove()
+    overlay = undefined
+    points = []
+  }
+  return (trace: GestureTrace | null) => {
+    if (!trace) return clear()
+    const { startX, startY, x, y } = trace
+    const dx = x - startX
+    const dy = y - startY
+    if (Math.hypot(dx, dy) < 7) return clear()
+    const direction = mouseGesture(dx, dy)
+    const hint = direction && label(direction)
+    if (direction && !hint) return clear()
+    if (!overlay) {
+      overlay = document.createElement('div')
+      overlay.className = 'mail-gesture'
+      overlay.setAttribute('aria-hidden', 'true')
+      const svg = document.createElementNS(ns, 'svg')
+      const dot = document.createElementNS(ns, 'circle')
+      dot.setAttribute('cx', String(startX))
+      dot.setAttribute('cy', String(startY))
+      dot.setAttribute('r', '5')
+      line = document.createElementNS(ns, 'polyline')
+      points.push(startX + ',' + startY)
+      svg.append(dot, line)
+      badge = document.createElement('div')
+      overlay.append(svg, badge)
+      document.body.append(overlay)
+    }
+    // Bound the path even for a long press with a high polling rate mouse.
+    if (points.length >= 256) points = points.filter((_, i) => i % 2 === 0)
+    points.push(x + ',' + y)
+    line.setAttribute('points', points.join(' '))
+    badge.hidden = !hint
+    if (!hint) return
+    if (badge.textContent !== hint) badge.textContent = hint
+    badge.style.left = Math.max(8, Math.min(innerWidth - 8 - badge.offsetWidth, x - badge.offsetWidth)) + 'px'
+    badge.style.top = (y + 24 + badge.offsetHeight <= innerHeight ? y + 16 : y - 16 - badge.offsetHeight) + 'px'
+  }
+}
+
+export function listenForMouseGestures(run: (dx: number, dy: number) => boolean, preview?: (trace: GestureTrace | null) => void) {
   let start: { x: number; y: number } | null = null
   let suppressMenu = false
   function reset() {
+    preview?.(null)
     start = null
     suppressMenu = false
+  }
+  function move(event: MouseEvent) {
+    if (!start) return
+    if (event.buttons !== 2 || navigationInputBlocked(event)) return reset()
+    preview?.({ startX: start.x, startY: start.y, x: event.clientX, y: event.clientY })
   }
   function down(event: MouseEvent) {
     reset()
@@ -31,6 +89,7 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean)
     }
   }
   function up(event: MouseEvent) {
+    preview?.(null)
     const from = start
     start = null
     if (!from || !eligible(event)) return
@@ -49,12 +108,17 @@ export function listenForMouseGestures(run: (dx: number, dy: number) => boolean)
     reset()
   }
   window.addEventListener('mousedown', down, true)
+  window.addEventListener('mousemove', move, true)
+  document.addEventListener('mouseleave', reset)
   window.addEventListener('mouseup', up, true)
   window.addEventListener('contextmenu', context, true)
   window.addEventListener('blur', reset)
   window.addEventListener('keydown', reset, true)
   window.addEventListener('pointercancel', reset, true)
   return () => {
+    reset()
+    document.removeEventListener('mouseleave', reset)
+    window.removeEventListener('mousemove', move, true)
     window.removeEventListener('mousedown', down, true)
     window.removeEventListener('mouseup', up, true)
     window.removeEventListener('contextmenu', context, true)

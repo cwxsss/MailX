@@ -1,10 +1,11 @@
 import { useEffectEvent, useLayoutEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { MailCategory } from '@/generated/accounts'
 import { isBrowserShortcut } from '@/lib/browser-defaults'
 import * as host from '@/lib/host'
 import { dismissAllBodyMenus, registerBodyInputHandler } from './body-height'
 import { mailboxAccountId, type Mailbox } from './mailbox'
-import { listenForMouseGestures, mouseGesture } from './mouse-gestures'
+import { createGesturePreview, listenForMouseGestures, mouseGesture, type MouseGesture } from './mouse-gestures'
 import {
   matchForwardedSingleKey,
   matchNavigationKey,
@@ -416,6 +417,7 @@ export function useWorkbenchNavigation({
   onRunShortcut,
   onPrint,
 }: UseWorkbenchNavigationOptions) {
+  const { t } = useTranslation('mail')
   const prevStartupApplied = useRef(startupApplied)
   const returningFromGroup = useRef(false)
   const lastConsumedNavButton = useRef<{ button: number; time: number } | null>(null)
@@ -459,6 +461,13 @@ export function useWorkbenchNavigation({
       onStepBack()
     }
     return true
+  })
+
+  const previewLabel = useEffectEvent((direction: MouseGesture) => {
+    if (direction === 'back') return (listHidden && readerActive) || inSubView ? '←  ' + t('gestureBack') : null
+    if (direction === 'forward') return canNavigate('forward') ? '→  ' + t('shortcutForward') : null
+    if (!gestureBrowse) return null
+    return direction === 'previous' ? '↑  ' + t('shortcutPrevious') : '↓  ' + t('shortcutNext')
   })
 
   const onGesture = useEffectEvent((dx: number, dy: number) => {
@@ -587,6 +596,19 @@ export function useWorkbenchNavigation({
   })
 
   useLayoutEffect(() => {
+    if (!gestures || blocked) return
+    const preview = createGesturePreview((direction) => previewLabel(direction))
+    const stopGestures = listenForMouseGestures((dx, dy) => onGesture(dx, dy), preview)
+    const stopBody = registerBodyInputHandler({
+      onGesturePreview: (trace) => preview(trace && !navigationInputBlocked() ? trace : null),
+    })
+    return () => {
+      stopGestures()
+      stopBody()
+    }
+  }, [gestures, blocked])
+
+  useLayoutEffect(() => {
     const handleMouseDown = (event: MouseEvent) => onMouseDown(event)
     const handleAuxClick = (event: MouseEvent) => onAuxClick(event)
     const handleMouseUp = (event: MouseEvent) => onMouseUp(event)
@@ -595,7 +617,6 @@ export function useWorkbenchNavigation({
     window.addEventListener('auxclick', handleAuxClick)
     window.addEventListener('mouseup', handleMouseUp)
     window.addEventListener('keydown', handleKeyDown)
-    const stopGestures = listenForMouseGestures((dx, dy) => onGesture(dx, dy))
     const stopBodyInput = registerBodyInputHandler({
       onGesture: (dx, dy) => !navigationInputBlocked() && onGesture(dx, dy),
       onNavigate: (direction) => onBodyNavigate(direction),
@@ -606,7 +627,6 @@ export function useWorkbenchNavigation({
       window.removeEventListener('auxclick', handleAuxClick)
       window.removeEventListener('mouseup', handleMouseUp)
       window.removeEventListener('keydown', handleKeyDown)
-      stopGestures()
       stopBodyInput()
     }
   }, [])

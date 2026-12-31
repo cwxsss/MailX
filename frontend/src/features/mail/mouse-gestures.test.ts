@@ -1,8 +1,28 @@
 import { fireEvent } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { listenForMouseGestures, mouseGesture } from './mouse-gestures'
+import { createGesturePreview, listenForMouseGestures, mouseGesture } from './mouse-gestures'
 
 describe('right-button gestures', () => {
+  it('clears the trail on cancellation, ignores jitter and never navigates before release', () => {
+    const run = vi.fn(() => true)
+    const stop = listenForMouseGestures(run, createGesturePreview(dir => dir === 'back' ? '← Back' : null))
+    try {
+      for (const cancel of [() => fireEvent.blur(window), () => fireEvent.keyDown(document.body, { key: 'Escape' }), () => fireEvent.pointerCancel(document.body)]) {
+        fireEvent.mouseDown(document.body, { button: 2, clientX: 105 })
+        fireEvent.mouseMove(document.body, { buttons: 2, clientX: 100 })
+        expect(document.querySelector('.mail-gesture')).toBeNull()
+        fireEvent.mouseMove(document.body, { buttons: 2, clientX: 25 })
+        expect(document.querySelector('.mail-gesture')).toHaveTextContent('← Back')
+        cancel()
+        expect(document.querySelector('.mail-gesture')).toBeNull()
+        fireEvent.mouseUp(document.body, { button: 2, clientX: 25 })
+      }
+      expect(run).not.toHaveBeenCalled()
+    } finally {
+      stop()
+    }
+  })
+
   it('requires a clear direction and sufficient distance', () => {
     expect(mouseGesture(-40, 10)).toBe('back')
     expect(mouseGesture(80, -12)).toBe('forward')

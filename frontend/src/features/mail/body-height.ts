@@ -8,6 +8,7 @@
 
 import { instanceStorageKey } from '@/lib/instance-storage'
 import type { BodyImageSource } from '@/lib/mailx-client'
+import type { GestureTrace } from './mouse-gestures'
 
 export const MIN_AUTO_HEIGHT = 48
 export const MAX_AUTO_HEIGHT = 16_000
@@ -181,6 +182,7 @@ export type BodyForwardedKeyPayload = {
 }
 
 export type BodyInputHandler = {
+  onGesturePreview?: (trace: GestureTrace | null) => void
   onGesture?: (dx: number, dy: number) => boolean
   onNavigate?: (direction: BodyNavigationDirection) => void
   onKey?: (payload: BodyForwardedKeyPayload) => void
@@ -196,6 +198,7 @@ export type BodyHydrateSlot = {
 }
 
 export type BodyFrameHandlers = {
+  gestureRect?: () => DOMRect | undefined
   onHeight?: (payload: BodyHeightPayload) => void
   onFocus?: () => void
   onLinkClick?: (payload: BodyContextMenuLink) => void
@@ -260,6 +263,13 @@ const handlers = new WeakMap<MessageEventSource, BodyFrameHandlers>()
 const registeredEntries = new Set<BodyFrameHandlers>()
 const extraMenuDismissers = new Set<() => void>()
 const bodyInputHandlers = new Set<BodyInputHandler>()
+let tracingFrame: BodyFrameHandlers | null = null
+
+function clearFrameTrace(entry: BodyFrameHandlers) {
+  if (tracingFrame !== entry) return
+  tracingFrame = null
+  for (const handler of bodyInputHandlers) handler.onGesturePreview?.(null)
+}
 let legacyWebviewNoticeDismissed = false
 const legacyWebviewNoticeListeners = new Set<() => void>()
 
@@ -426,6 +436,21 @@ function onWindowMessage(event: MessageEvent) {
   if (!entry) return
   const data = event.data as Record<string, unknown> | null
   if (!data || typeof data !== 'object') return
+  if (data.type === 'mailx:body-gesture') {
+    if (data.end === true) return clearFrameTrace(entry)
+    const { startX, startY, x, y } = data
+    if (typeof startX !== 'number' || typeof startY !== 'number' || typeof x !== 'number' || typeof y !== 'number'
+      || ![startX, startY, x, y].every(Number.isFinite)) return
+    const rect = entry.gestureRect?.()
+    if (!rect || startX < 0 || startY < 0 || startX > rect.width || startY > rect.height
+      || x < 0 || y < 0 || x > rect.width || y > rect.height) return
+    if (tracingFrame && tracingFrame !== entry) clearFrameTrace(tracingFrame)
+    tracingFrame = entry
+    for (const handler of bodyInputHandlers) {
+      handler.onGesturePreview?.({ startX: rect.left + startX, startY: rect.top + startY, x: rect.left + x, y: rect.top + y })
+    }
+    return
+  }
   if (data.type === 'mailx:body-focus') {
     entry.onFocus?.()
     return
@@ -554,6 +579,7 @@ export function registerBodyHeightListener(
   return () => {
     if (released) return
     released = true
+    clearFrameTrace(entry)
     registeredEntries.delete(entry)
     if (handlers.get(source) === entry) {
       handlers.delete(source)

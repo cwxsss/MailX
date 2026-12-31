@@ -453,7 +453,10 @@ describe('body link menu resilience and host script behavior', () => {
       const drag = (type: string, clientX: number) =>
         para.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, button: 2, clientX, clientY: 50 }))
       drag('mousedown', 125)
+      para.dispatchEvent(new win.MouseEvent('mousemove', { bubbles: true, buttons: 2, clientX: 60, clientY: 55 }))
+      expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-gesture', startX: 125, startY: 50, x: 60, y: 55 })
       drag('mouseup', 35)
+      expect(posted.pop()?.msg).toEqual({ type: 'mailx:body-gesture', end: true })
       drag('contextmenu', 35)
       expect(posted.pop()?.msg).toMatchObject({ type: 'mailx:body-context-menu', dragX: -90, dragY: 0 })
       drag('contextmenu', 35)
