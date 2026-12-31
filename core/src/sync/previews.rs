@@ -19,6 +19,7 @@ use tokio::{runtime::Handle, task::AbortHandle};
 use crate::{
     AppError, ErrorCode,
     accounts::{AccountService, sync_plan::SyncPlan},
+    diagnostics::ImapLoginChannel,
     events::{CoreEvent, EmailPreviewItem, EmailPreviews, Events},
     ews::{EwsClient, EwsError},
     imap::{
@@ -29,6 +30,7 @@ use crate::{
         preview::{PreviewText, extract},
     },
     storage::{bodies::BodyIdentity, ews::EwsItem, previews::PreviewOutcome},
+    sync::sign_in::SignInFor,
 };
 
 pub(crate) struct PreviewManager {
@@ -645,8 +647,13 @@ async fn connect(shared: &Shared, plan: &SyncPlan) -> Result<imap::Session, Imap
             .await
             .map_err(|_| ImapError::Protocol("test connector dropped".into()))?;
     }
-    let _ = shared;
-    imap::open_body_session(&plan.route, &plan.login).await
+    super::diagnostics::open_body_session(
+        plan,
+        SignInFor::Background,
+        ImapLoginChannel::Preview,
+        shared.events.diagnostics(),
+    )
+    .await
 }
 
 #[cfg(test)]

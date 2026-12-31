@@ -8,7 +8,6 @@ import {
   CloudSyncIcon,
   Copy01Icon,
   Edit02Icon,
-  MoreHorizontalIcon,
   Shield01Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
@@ -27,13 +26,6 @@ import { Button } from '@/components/ui/button'
 import { writeClipboardText } from '@/lib/clipboard'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import type {
@@ -55,7 +47,7 @@ import { errorText } from '@/i18n/errors'
 import { supports } from '@/lib/host/capabilities'
 import type { MailxClient } from '@/lib/mailx-client'
 import { e2eeSyncKeys, invalidateSyncedCaches } from '@/lib/query-client'
-import { recoveryKeyText } from '@/lib/recovery-key'
+import { normalizeRecoveryKeyInput, recoveryKeyText } from '@/lib/recovery-key'
 import { cn } from '@/lib/utils'
 import { ProxyPasswordFields, ProxyRows } from './proxy-rows'
 import { formatServiceRouteSummary } from './route-summary'
@@ -348,10 +340,16 @@ function MergePreviewDetails({ preview }: { preview: E2eeMergePreview }) {
 
       <ul className="space-y-1 rounded-lg bg-muted/50 px-3 py-2.5 text-xs">
         <li>{t('syncBackup.previewAccounts', { count: preview.remoteAccountCount })}</li>
+        {preview.remoteContactCount > 0 && (
+          <li>{t('syncBackup.previewContacts', { count: preview.remoteContactCount })}</li>
+        )}
         <li>{t('syncBackup.previewSignatures', { count: preview.remoteSignatureCount })}</li>
         <li>{t('syncBackup.previewTemplates', { count: preview.remoteTemplateCount })}</li>
         <li>{t('syncBackup.previewTags', { count: preview.remoteTagCount })}</li>
         <li>{t('syncBackup.previewRules', { count: preview.remoteRuleCount })}</li>
+        {preview.remoteOpenpgpKeyCount > 0 && (
+          <li>{t('syncBackup.previewOpenpgpKeys', { count: preview.remoteOpenpgpKeyCount })}</li>
+        )}
         {preview.hasRemoteSecrets && (
           <li className="text-amber-700 dark:text-amber-300">{t('syncBackup.previewHasSecrets')}</li>
         )}
@@ -362,6 +360,85 @@ function MergePreviewDetails({ preview }: { preview: E2eeMergePreview }) {
           {t('syncBackup.previewPassthroughHint', { count: preview.passthroughRecordCount })}
         </p>
       )}
+    </div>
+  )
+}
+
+function SyncCategoryRow({
+  id,
+  anchor,
+  label,
+  checked,
+  disabled,
+  items,
+  note,
+  extraControl,
+  onCheckedChange,
+}: {
+  id: string
+  anchor: string
+  label: string
+  checked: boolean
+  disabled: boolean
+  items: string[]
+  note?: string
+  extraControl?: React.ReactNode
+  onCheckedChange: (checked: boolean) => void
+}) {
+  return (
+    <div
+      data-settings-row=""
+      data-settings-anchor={anchor}
+      data-sync-active={checked ? 'true' : 'false'}
+      className="flex items-start justify-between gap-4 py-3"
+    >
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            className={cn(
+              'size-1.5 shrink-0 rounded-full transition-colors',
+              checked ? 'bg-primary' : 'border border-muted-foreground/45 bg-transparent',
+            )}
+          />
+          <label
+            htmlFor={id}
+            className={cn(
+              'cursor-pointer text-sm leading-snug font-medium transition-colors',
+              checked ? 'text-foreground' : 'text-muted-foreground',
+            )}
+          >
+            {label}
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 pl-3.5">
+          {items.map((item) => (
+            <span
+              key={item}
+              className={cn(
+                'inline-flex items-center rounded-md px-2 py-0.5 text-[11px] leading-tight transition-colors',
+                checked
+                  ? 'bg-primary/8 text-foreground/85 dark:bg-primary/15'
+                  : 'bg-muted/65 text-muted-foreground/75',
+              )}
+            >
+              {item}
+            </span>
+          ))}
+        </div>
+        {note && (
+          <p className="pl-3.5 text-[11px] leading-relaxed text-muted-foreground">{note}</p>
+        )}
+      </div>
+      <div className="flex shrink-0 items-center gap-2 pt-0.5">
+        {extraControl}
+        <Switch
+          id={id}
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={onCheckedChange}
+        />
+      </div>
     </div>
   )
 }
@@ -431,7 +508,6 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const status = statusQuery.data
   const [actionError, setActionError] = useState<unknown>(null)
   const [noticeText, setNoticeText] = useState<string | null>(null)
-  const [switchingProvider, setSwitchingProvider] = useState(false)
   const [locationCopyState, setLocationCopyState] = useState<'idle' | 'copied'>('idle')
   const copyTimerRef = useRef<number | null>(null)
 
@@ -446,6 +522,8 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const [modalRoutePassword, setModalRoutePassword] = useState<SecretUpdate>({ action: 'keep' })
   const [modalRoutePwVersion, setModalRoutePwVersion] = useState(0)
   const [modalVaultMode, setModalVaultMode] = useState<'create' | 'existing'>('create')
+  const [modalExistingAuthMode, setModalExistingAuthMode] = useState<'passphrase' | 'recoveryKey'>('passphrase')
+  const [modalRecoveryKey, setModalRecoveryKey] = useState('')
   const [modalPassphrase, setModalPassphrase] = useState('')
   const [modalPassphraseConfirm, setModalPassphraseConfirm] = useState('')
   const [modalAutoSync, setModalAutoSync] = useState(true)
@@ -458,6 +536,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const s3EndpointInputRef = useRef<HTMLInputElement | null>(null)
   const s3BucketInputRef = useRef<HTMLInputElement | null>(null)
   const repoSlugInputRef = useRef<HTMLInputElement | null>(null)
+  const modalRecoveryKeyInputRef = useRef<HTMLTextAreaElement | null>(null)
   const modalPassphraseInputRef = useRef<HTMLInputElement | null>(null)
   const modalConfirmPassphraseInputRef = useRef<HTMLInputElement | null>(null)
   const modalTestSeqRef = useRef(0)
@@ -489,6 +568,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const [mergeStrategy, setMergeStrategy] = useState<E2eeMergeStrategy>('merge')
   const [mergeEnableSecrets, setMergeEnableSecrets] = useState(false)
   const [pendingUnlockPassphrase, setPendingUnlockPassphrase] = useState('')
+  const [pendingUnlockRecoveryKey, setPendingUnlockRecoveryKey] = useState('')
   const [mergeError, setMergeError] = useState<unknown>(null)
 
   // Restore from remote confirmation dialog
@@ -575,8 +655,12 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
       if (result.reachable && !result.remoteIncompatibleFormat) {
         if (result.remoteVaultExists) {
           setModalVaultMode('existing')
-          setModalPassphraseConfirm('')
+          if (modalExistingAuthMode === 'passphrase') {
+            setModalPassphraseConfirm('')
+          }
         } else {
+          setModalExistingAuthMode('passphrase')
+          setModalRecoveryKey('')
           setModalVaultMode((prev) => {
             if (prev !== 'create') {
               queueMicrotask(() => modalConfirmPassphraseInputRef.current?.focus())
@@ -601,12 +685,16 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
     mutationFn: async ({
       editingSameUnlocked,
       vaultMode,
+      existingAuthMode,
+      recoveryKey,
       autoSync,
       syncSecrets,
       hasVerifiedExistingVault,
     }: {
       editingSameUnlocked: boolean
       vaultMode: 'create' | 'existing'
+      existingAuthMode: 'passphrase' | 'recoveryKey'
+      recoveryKey?: string
       autoSync: boolean
       syncSecrets: boolean
       hasVerifiedExistingVault: boolean
@@ -649,12 +737,19 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
       if (!shouldUnlock) {
         return { kind: 'savedOnly' as const, status: savedStatus }
       }
+      const usingRecoveryKey = !editingSameUnlocked && vaultMode === 'existing' && existingAuthMode === 'recoveryKey'
       try {
         const outcome = await client.e2eeSyncSetupOrUnlock({
           passphrase: modalPassphrase,
+          ...(usingRecoveryKey && recoveryKey ? { recoveryKey } : {}),
           confirmMerge: null,
         })
-        return { kind: 'unlocked' as const, outcome, passphrase: modalPassphrase }
+        return {
+          kind: 'unlocked' as const,
+          outcome,
+          passphrase: modalPassphrase,
+          recoveryKey: usingRecoveryKey ? recoveryKey : undefined,
+        }
       } catch (err) {
         if (wasUnconfigured) {
           // Roll back half-saved uninitialized config (including categories and route) so closing
@@ -690,6 +785,9 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         setModalError(null)
         setModalTestResult(result.probe)
         setModalVaultMode('create')
+        setModalExistingAuthMode('passphrase')
+        setModalRecoveryKey('')
+        setModalPassphraseConfirm('')
         setModalValidationMessage(t('syncBackup.probeEmptyRequiresConfirm'))
         queueMicrotask(() => modalConfirmPassphraseInputRef.current?.focus())
         return
@@ -698,7 +796,8 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
       setModalValidationMessage(null)
       setActionError(null)
       setProviderModalKind(null)
-      setSwitchingProvider(false)
+      setModalExistingAuthMode('passphrase')
+      setModalRecoveryKey('')
       setModalPassphrase('')
       setModalPassphraseConfirm('')
       setModalTestResult(null)
@@ -709,12 +808,17 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
       }
       if (result.outcome.state === 'needsMergeConfirmation') {
         setPendingUnlockPassphrase(result.passphrase)
+        setPendingUnlockRecoveryKey(result.recoveryKey ?? '')
         setMergeStrategy('merge')
         setMergeEnableSecrets(false)
         setMergeError(null)
         setMergePreview(result.outcome.preview)
       } else {
-        setNoticeText(t('syncBackup.unlockedNotice'))
+        setNoticeText(
+          result.recoveryKey
+            ? t('syncBackup.passphraseResetNotice')
+            : t('syncBackup.unlockedNotice'),
+        )
         updateCachedStatus(result.outcome.status)
         invalidateSyncedCaches(queryClient)
         if (result.outcome.createdNewVault && result.outcome.recoveryKey) {
@@ -737,10 +841,12 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const setupUnlockMutation = useMutation({
     mutationFn: async ({
       pass,
+      recoveryKey,
       strategy,
       enableSecrets,
     }: {
       pass: string
+      recoveryKey?: string
       strategy: E2eeMergeStrategy | null
       enableSecrets?: boolean
     }) => {
@@ -759,7 +865,11 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         updateCachedStatus(updated)
       }
       try {
-        return await client.e2eeSyncSetupOrUnlock({ passphrase: pass, confirmMerge: strategy })
+        return await client.e2eeSyncSetupOrUnlock({
+          passphrase: pass,
+          ...(recoveryKey ? { recoveryKey } : {}),
+          confirmMerge: strategy,
+        })
       } catch (err) {
         if (enabledSecretsBeforeMerge && status?.backend && previousCategories) {
           try {
@@ -786,6 +896,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         setUnlockDialogOpen(false)
         setUnlockPassphrase('')
         setPendingUnlockPassphrase(vars.pass)
+        setPendingUnlockRecoveryKey(vars.recoveryKey ?? '')
         setMergeStrategy('merge')
         setMergeEnableSecrets(false)
         setMergePreview(outcome.preview)
@@ -795,7 +906,12 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         setMergePreview(null)
         setMergeEnableSecrets(false)
         setPendingUnlockPassphrase('')
-        setNoticeText(t('syncBackup.unlockedNotice'))
+        setPendingUnlockRecoveryKey('')
+        setNoticeText(
+          vars.recoveryKey
+            ? t('syncBackup.passphraseResetNotice')
+            : t('syncBackup.unlockedNotice'),
+        )
         updateCachedStatus(outcome.status)
         invalidateSyncedCaches(queryClient)
         if (outcome.createdNewVault && outcome.recoveryKey) {
@@ -859,7 +975,6 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
     onSuccess: (next) => {
       setActionError(null)
       setDisconnectConfirmOpen(false)
-      setSwitchingProvider(false)
       setNoticeText(t('syncBackup.disconnectedNotice'))
       updateCachedStatus(next)
     },
@@ -902,20 +1017,53 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   })
 
   const resetPassMutation = useMutation({
-    mutationFn: () =>
-      client.e2eeSyncResetPassphrase({
-        recoveryKey: resetRecoveryKey,
+    mutationFn: async () => {
+      const normalizedKey = normalizeRecoveryKeyInput(resetRecoveryKey)
+      // When this device has not bound a vault yet (e.g. saved backend while holding local
+      // accounts), route through `setup_or_unlock` so a merge preview can confirm before joining.
+      if (!status?.vaultId) {
+        const outcome = await client.e2eeSyncSetupOrUnlock({
+          passphrase: resetNextPass,
+          recoveryKey: normalizedKey,
+          confirmMerge: null,
+        })
+        return {
+          kind: 'setupOutcome' as const,
+          outcome,
+          passphrase: resetNextPass,
+          recoveryKey: normalizedKey,
+        }
+      }
+      const next = await client.e2eeSyncResetPassphrase({
+        recoveryKey: normalizedKey,
         newPassphrase: resetNextPass,
-      }),
-    onSuccess: (next) => {
+      })
+      return { kind: 'resetDone' as const, status: next }
+    },
+    onSuccess: (result) => {
       setResetPassError(null)
       setActionError(null)
       setResetPassOpen(false)
       setResetRecoveryKey('')
       setResetNextPass('')
       setResetNextPassConfirm('')
+      if (result.kind === 'setupOutcome') {
+        if (result.outcome.state === 'needsMergeConfirmation') {
+          setPendingUnlockPassphrase(result.passphrase)
+          setPendingUnlockRecoveryKey(result.recoveryKey)
+          setMergeStrategy('merge')
+          setMergeEnableSecrets(false)
+          setMergeError(null)
+          setMergePreview(result.outcome.preview)
+          return
+        }
+        setNoticeText(t('syncBackup.passphraseResetNotice'))
+        updateCachedStatus(result.outcome.status)
+        invalidateSyncedCaches(queryClient)
+        return
+      }
       setNoticeText(t('syncBackup.passphraseResetNotice'))
-      updateCachedStatus(next)
+      updateCachedStatus(result.status)
       invalidateSyncedCaches(queryClient)
     },
     onError: (err) => {
@@ -990,7 +1138,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
 
   const importUnlock =
     importUnlockMode === 'recoveryKey'
-      ? { recoveryKey: importRecoveryKey }
+      ? { recoveryKey: normalizeRecoveryKeyInput(importRecoveryKey) }
       : { passphrase: importPass }
 
   const previewBackupMutation = useMutation({
@@ -1130,12 +1278,13 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
   const openProviderModal = (kind: E2eeBackendKind) => {
     const existingSame = status.backend?.kind === kind ? status.backend : null
     modalTestSeqRef.current += 1
-    setSwitchingProvider(false)
     setModalForm(emptyBackendForm(existingSame, kind))
     setModalRoute(status.route)
     setModalRoutePassword({ action: 'keep' })
     setModalPassphrase('')
     setModalPassphraseConfirm('')
+    setModalRecoveryKey('')
+    setModalExistingAuthMode('passphrase')
     setModalVaultMode(existingSame && status.vaultId ? 'existing' : 'create')
     setModalAutoSync(existingSame && isUnlocked ? status.autoSync : true)
     setModalSyncSecrets(status.categories.secrets)
@@ -1145,9 +1294,39 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
     setProviderModalKind(kind)
   }
 
+  const closeProviderModal = () => {
+    modalTestSeqRef.current += 1
+    setProviderModalKind(null)
+    setModalExistingAuthMode('passphrase')
+    setModalRecoveryKey('')
+    setModalPassphrase('')
+    setModalPassphraseConfirm('')
+    setModalError(null)
+    setModalValidationMessage(null)
+    setModalTestResult(null)
+  }
+
+  const switchModalProvider = (kind: E2eeBackendKind) => {
+    if (kind === modalForm.kind) return
+    const existingSame = status.backend?.kind === kind ? status.backend : null
+    invalidateModalTest()
+    setModalForm(emptyBackendForm(existingSame, kind))
+    setModalPassphrase('')
+    setModalPassphraseConfirm('')
+    setModalRecoveryKey('')
+    setModalExistingAuthMode('passphrase')
+    setModalVaultMode(existingSame && status.vaultId ? 'existing' : 'create')
+    setProviderModalKind(kind)
+  }
+
   const modalCreatingNewVault = !isEditingSameUnlockedBackend && modalVaultMode === 'create'
+  const modalUsingRecoveryKey =
+    !isEditingSameUnlockedBackend &&
+    modalVaultMode === 'existing' &&
+    modalExistingAuthMode === 'recoveryKey'
+  const modalNeedsPassphraseConfirm = modalCreatingNewVault || modalUsingRecoveryKey
   const modalPassphraseMismatch =
-    modalCreatingNewVault &&
+    modalNeedsPassphraseConfirm &&
     modalPassphraseConfirm.length > 0 &&
     modalPassphrase !== modalPassphraseConfirm
   const modalIsJianguoyun =
@@ -1192,14 +1371,39 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
 
   const handleModalSaveClick = () => {
     if (!validateConnectionFields()) return
+    let normalizedRecoveryKey: string | undefined
     if (!isEditingSameUnlockedBackend) {
+      if (
+        modalVaultMode === 'existing' &&
+        modalTestResult?.reachable &&
+        !modalTestResult.remoteIncompatibleFormat &&
+        !modalTestResult.remoteVaultExists
+      ) {
+        setModalError(null)
+        setModalVaultMode('create')
+        setModalExistingAuthMode('passphrase')
+        setModalRecoveryKey('')
+        setModalPassphraseConfirm('')
+        setModalValidationMessage(t('syncBackup.probeEmptyRequiresConfirm'))
+        queueMicrotask(() => modalConfirmPassphraseInputRef.current?.focus())
+        return
+      }
+      if (modalUsingRecoveryKey) {
+        normalizedRecoveryKey = normalizeRecoveryKeyInput(modalRecoveryKey)
+        if (normalizedRecoveryKey.length === 0) {
+          setModalError(null)
+          setModalValidationMessage(t('syncBackup.validationRecoveryKeyRequired'))
+          modalRecoveryKeyInputRef.current?.focus()
+          return
+        }
+      }
       if (modalPassphrase.length === 0) {
         setModalError(null)
         setModalValidationMessage(t('syncBackup.validationPassphraseRequired'))
         modalPassphraseInputRef.current?.focus()
         return
       }
-      if (modalVaultMode === 'create') {
+      if (modalNeedsPassphraseConfirm) {
         if (modalPassphraseConfirm.length === 0) {
           setModalError(null)
           setModalValidationMessage(t('syncBackup.validationConfirmPassphraseRequired'))
@@ -1212,16 +1416,6 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
           modalConfirmPassphraseInputRef.current?.focus()
           return
         }
-      } else if (
-        modalTestResult?.reachable &&
-        !modalTestResult.remoteIncompatibleFormat &&
-        !modalTestResult.remoteVaultExists
-      ) {
-        setModalError(null)
-        setModalVaultMode('create')
-        setModalValidationMessage(t('syncBackup.probeEmptyRequiresConfirm'))
-        queueMicrotask(() => modalConfirmPassphraseInputRef.current?.focus())
-        return
       }
     }
     const hasVerifiedExistingVault = Boolean(
@@ -1234,6 +1428,8 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
     saveProviderMutation.mutate({
       editingSameUnlocked: isEditingSameUnlockedBackend,
       vaultMode: modalVaultMode,
+      existingAuthMode: modalExistingAuthMode,
+      recoveryKey: normalizedRecoveryKey,
       autoSync: modalAutoSync,
       syncSecrets: modalSyncSecrets,
       hasVerifiedExistingVault,
@@ -1402,7 +1598,11 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         }
       >
         {/* Row 1: Bound storage card (configured) or 7-provider selector (unconfigured) */}
-        <div data-settings-row="" className="flex flex-col gap-3">
+        <div
+          data-settings-row=""
+          data-settings-anchor="syncBackup.server"
+          className="flex flex-col gap-3"
+        >
           <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -1468,96 +1668,42 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                   <HugeiconsIcon icon={Edit02Icon} strokeWidth={1.75} className="size-3.5" />
                   <span>{t('syncBackup.editConnection')}</span>
                 </Button>
-                <DropdownMenu>
-                  <DropdownMenuTrigger
-                    render={
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon-sm"
-                        disabled={busy}
-                        aria-label={t('syncBackup.moreServerActions')}
-                      />
-                    }
-                  >
-                    <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} className="size-4" />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="min-w-44">
-                    <DropdownMenuItem onClick={() => setSwitchingProvider((prev) => !prev)}>
-                      {t('syncBackup.switchProvider')}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      variant="destructive"
-                      onClick={() => setDisconnectConfirmOpen(true)}
-                    >
-                      {t('syncBackup.disconnect')}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  onClick={() => setDisconnectConfirmOpen(true)}
+                >
+                  {t('syncBackup.disconnectShort')}
+                </Button>
               </div>
             )}
           </div>
 
           {!status.backend && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {PROVIDER_BUTTONS.map(({ kind, key }) => (
-                <Button
-                  key={kind}
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => openProviderModal(kind)}
-                >
-                  {t(`syncBackup.${key}`)}
-                </Button>
-              ))}
-            </div>
-          )}
-
-          {status.backend && switchingProvider && (
-            <div
-              data-testid="e2ee-switch-provider-panel"
-              className="flex flex-col gap-2.5 rounded-lg bg-muted/40 p-3"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-xs font-medium text-foreground">
-                    {t('syncBackup.switchProviderTitle')}
-                  </span>
-                  <span className="text-[11px] leading-relaxed text-muted-foreground">
-                    {t('syncBackup.switchProviderHint')}
-                  </span>
-                </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setSwitchingProvider(false)}
-                >
-                  {t('syncBackup.cancel')}
-                </Button>
-              </div>
+            <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                {PROVIDER_BUTTONS.map(({ kind, key }) => {
-                  const active = status.backend?.kind === kind
-                  return (
-                    <Button
-                      key={kind}
-                      type="button"
-                      variant={active ? 'secondary' : 'outline'}
-                      size="sm"
-                      disabled={busy}
-                      aria-pressed={active}
-                      className={cn(active && 'ring-1 ring-primary/35')}
-                      onClick={() => openProviderModal(kind)}
-                    >
-                      {t(`syncBackup.${key}`)}
-                    </Button>
-                  )
-                })}
+                {PROVIDER_BUTTONS.map(({ kind, key }) => (
+                  <Button
+                    key={kind}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => openProviderModal(kind)}
+                  >
+                    {t(`syncBackup.${key}`)}
+                  </Button>
+                ))}
               </div>
+              <p
+                data-settings-anchor="syncBackup.security"
+                className="text-[11px] leading-relaxed text-muted-foreground"
+              >
+                {t('syncBackup.unconfiguredRecoveryHint')}
+              </p>
             </div>
           )}
         </div>
@@ -1566,6 +1712,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         {status.backend && !isUnlocked && (
           <div
             data-settings-row=""
+            data-settings-anchor="syncBackup.security"
             data-testid="e2ee-locked-banner"
             className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-amber-500/10 px-3.5 py-3"
           >
@@ -1587,7 +1734,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
                 disabled={busy}
                 onClick={() => {
@@ -1595,7 +1742,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                   setResetPassOpen(true)
                 }}
               >
-                {t('syncBackup.recoveryKeyForgot')}
+                {t('syncBackup.resetWithRecoveryShort')}
               </Button>
               <Button
                 type="button"
@@ -1684,6 +1831,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
           <SettingsRow
             label={t('syncBackup.syncRowLabel')}
             description={syncRowDescription}
+            anchor="syncBackup.syncActions"
           >
             <div className="flex flex-wrap items-center justify-end gap-2">
               <Button
@@ -1724,9 +1872,27 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
           <SettingsRow
             label={t('syncBackup.securityRowLabel')}
             description={t('syncBackup.securityRowDesc')}
+            anchor="syncBackup.security"
             wideControl
           >
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => {
+                  setRecoveryIsFirstSetup(false)
+                  setRecoveryError(null)
+                  setRecoveryPass('')
+                  setRecoveryWords(null)
+                  setRecoveryCopyState('idle')
+                  setRecoverySaved(false)
+                  setRecoveryOpen(true)
+                }}
+              >
+                {t('syncBackup.recoveryKeyOpen')}
+              </Button>
               <Button
                 type="button"
                 variant="outline"
@@ -1745,16 +1911,11 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                 size="sm"
                 disabled={busy}
                 onClick={() => {
-                  setRecoveryIsFirstSetup(false)
-                  setRecoveryError(null)
-                  setRecoveryPass('')
-                  setRecoveryWords(null)
-                  setRecoveryCopyState('idle')
-                  setRecoverySaved(false)
-                  setRecoveryOpen(true)
+                  setResetPassError(null)
+                  setResetPassOpen(true)
                 }}
               >
-                {t('syncBackup.recoveryKeyOpen')}
+                {t('syncBackup.resetWithRecoveryShort')}
               </Button>
               <Button
                 type="button"
@@ -1834,123 +1995,238 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         )}
       </SettingsGroup>
 
-      {/* Card 2: What to Sync (6 Categories) */}
-      <SettingsGroup title={t('syncBackup.categoriesSection')} anchor="syncBackup.categories">
-        <p className="py-3 text-xs leading-relaxed text-muted-foreground">
-          {t('syncBackup.categoriesBoundaryNote')}
-        </p>
-
-        <SettingsRow
-          label={t('syncBackup.catAccounts')}
-          description={t('syncBackup.catAccountsDesc')}
-          htmlFor="e2ee-cat-accounts"
-          anchor="syncBackup.catAccounts"
-        >
-          <Switch
-            id="e2ee-cat-accounts"
-            checked={status.categories.accounts}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('accounts', checked)}
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          label={t('syncBackup.catSecrets')}
-          description={t('syncBackup.catSecretsDesc')}
-          htmlFor="e2ee-cat-secrets"
-          anchor="syncBackup.catSecrets"
-        >
-          <div className="flex items-center gap-2">
-            {isUnlocked && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() => setClearSecretsConfirmOpen(true)}
+      {/* Card 2: What to Sync (Grouped, chip-annotated for instant ON/OFF scanning) */}
+      {(() => {
+        const categoryFlags = [
+          status.categories.accounts,
+          status.categories.contacts,
+          status.categories.organize,
+          status.categories.composeAssets,
+          status.categories.preferences,
+          status.categories.openpgp,
+          status.categories.secrets,
+          status.categories.networkRoutes,
+          status.categories.offlineCache,
+        ]
+        const enabledCount = categoryFlags.filter(Boolean).length
+        const totalCount = categoryFlags.length
+        return (
+          <SettingsGroup
+            title={t('syncBackup.categoriesSection')}
+            anchor="syncBackup.categories"
+            badge={
+              <span
+                data-testid="e2ee-categories-count-badge"
+                className={cn(
+                  'inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium',
+                  enabledCount > 0
+                    ? 'bg-primary/10 text-primary'
+                    : 'bg-muted text-muted-foreground',
+                )}
               >
-                {t('syncBackup.clearRemoteSecrets')}
-              </Button>
-            )}
-            <Switch
+                {t('syncBackup.categoriesEnabledBadge', {
+                  enabled: enabledCount,
+                  total: totalCount,
+                })}
+              </span>
+            }
+          >
+            <p className="py-3 text-xs leading-relaxed text-muted-foreground">
+              {t('syncBackup.categoriesBoundaryNote')}
+            </p>
+
+            <div
+              data-settings-notice=""
+              className="pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground"
+            >
+              {t('syncBackup.categoriesRegularGroup')}
+            </div>
+
+            <SyncCategoryRow
+              id="e2ee-cat-accounts"
+              anchor="syncBackup.catAccounts"
+              label={t('syncBackup.catAccounts')}
+              checked={status.categories.accounts}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipAccountsConnections'),
+                t('syncBackup.chipSenderAliases'),
+                t('syncBackup.chipAccountOrder'),
+                t('syncBackup.chipFolderRoles'),
+                t('syncBackup.chipFolderPinsAndOrder'),
+              ]}
+              note={t('syncBackup.catAccountsNote')}
+              onCheckedChange={(checked) => toggleCategory('accounts', checked)}
+            />
+
+            <SyncCategoryRow
+              id="e2ee-cat-contacts"
+              anchor="syncBackup.catContacts"
+              label={t('syncBackup.catContacts')}
+              checked={status.categories.contacts}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipSavedContacts'),
+                t('syncBackup.chipContactGroups'),
+                t('syncBackup.chipSenderAggregations'),
+                t('syncBackup.chipSuggestionSuppressions'),
+              ]}
+              onCheckedChange={(checked) => toggleCategory('contacts', checked)}
+            />
+
+            <SyncCategoryRow
+              id="e2ee-cat-organize"
+              anchor="syncBackup.catOrganize"
+              label={t('syncBackup.catOrganize')}
+              checked={status.categories.organize}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipMailCategories'),
+                t('syncBackup.chipTagsAndMessageTags'),
+                t('syncBackup.chipSenderRules'),
+                t('syncBackup.chipMailRules'),
+              ]}
+              onCheckedChange={(checked) => toggleCategory('organize', checked)}
+            />
+
+            <SyncCategoryRow
+              id="e2ee-cat-compose"
+              anchor="syncBackup.catComposeAssets"
+              label={t('syncBackup.catComposeAssets')}
+              checked={status.categories.composeAssets}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipSignatures'),
+                t('syncBackup.chipTemplates'),
+                t('syncBackup.chipDefaultBindings'),
+              ]}
+              onCheckedChange={(checked) => toggleCategory('composeAssets', checked)}
+            />
+
+            <SyncCategoryRow
+              id="e2ee-cat-preferences"
+              anchor="syncBackup.catPreferences"
+              label={t('syncBackup.catPreferences')}
+              checked={status.categories.preferences}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipReadingComposePrefs'),
+                t('syncBackup.chipProfiles'),
+                t('syncBackup.chipSidebarLayout'),
+                t('syncBackup.chipNowAndAiModels'),
+                t('syncBackup.chipAlertMutes'),
+              ]}
+              onCheckedChange={(checked) => toggleCategory('preferences', checked)}
+            />
+
+            <SyncCategoryRow
+              id="e2ee-cat-openpgp"
+              anchor="syncBackup.catOpenpgp"
+              label={t('syncBackup.catOpenpgp')}
+              checked={status.categories.openpgp}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipOpenpgpPublicKeys'),
+                t('syncBackup.chipOpenpgpSenderDefaults'),
+              ]}
+              note={t('syncBackup.catOpenpgpNote')}
+              onCheckedChange={(checked) => toggleCategory('openpgp', checked)}
+            />
+
+            <div
+              data-settings-notice=""
+              className="pt-4 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground"
+            >
+              {t('syncBackup.categoriesOptInGroup')}
+            </div>
+
+            <SyncCategoryRow
               id="e2ee-cat-secrets"
+              anchor="syncBackup.catSecrets"
+              label={t('syncBackup.catSecrets')}
               checked={status.categories.secrets}
               disabled={busy}
+              items={[
+                t('syncBackup.chipMailboxPasswords'),
+                t('syncBackup.chipApiKeys'),
+                t('syncBackup.chipOpenpgpSecretKeys'),
+                t('syncBackup.chipProxyPasswords'),
+              ]}
+              note={t('syncBackup.catSecretsNote')}
+              extraControl={
+                isUnlocked ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => setClearSecretsConfirmOpen(true)}
+                  >
+                    {t('syncBackup.clearRemoteSecrets')}
+                  </Button>
+                ) : undefined
+              }
               onCheckedChange={(checked) => toggleCategory('secrets', checked)}
             />
-          </div>
-        </SettingsRow>
 
-        <SettingsRow
-          label={t('syncBackup.catComposeAssets')}
-          description={t('syncBackup.catComposeAssetsDesc')}
-          htmlFor="e2ee-cat-compose"
-          anchor="syncBackup.catComposeAssets"
-        >
-          <Switch
-            id="e2ee-cat-compose"
-            checked={status.categories.composeAssets}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('composeAssets', checked)}
-          />
-        </SettingsRow>
+            <SyncCategoryRow
+              id="e2ee-cat-network-routes"
+              anchor="syncBackup.catNetworkRoutes"
+              label={t('syncBackup.catNetworkRoutes')}
+              checked={status.categories.networkRoutes}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipDefaultRoute'),
+                t('syncBackup.chipFeatureProxies'),
+              ]}
+              note={t('syncBackup.catNetworkRoutesNote')}
+              onCheckedChange={(checked) => toggleCategory('networkRoutes', checked)}
+            />
 
-        <SettingsRow
-          label={t('syncBackup.catOrganize')}
-          description={t('syncBackup.catOrganizeDesc')}
-          htmlFor="e2ee-cat-organize"
-          anchor="syncBackup.catOrganize"
-        >
-          <Switch
-            id="e2ee-cat-organize"
-            checked={status.categories.organize}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('organize', checked)}
-          />
-        </SettingsRow>
+            <SyncCategoryRow
+              id="e2ee-cat-offline-cache"
+              anchor="syncBackup.catOfflineCache"
+              label={t('syncBackup.catOfflineCache')}
+              checked={status.categories.offlineCache}
+              disabled={busy}
+              items={[
+                t('syncBackup.chipGlobalOfflineWindow'),
+                t('syncBackup.chipAccountOfflineWindow'),
+              ]}
+              note={t('syncBackup.catOfflineCacheNote')}
+              onCheckedChange={(checked) => toggleCategory('offlineCache', checked)}
+            />
 
-        <SettingsRow
-          label={t('syncBackup.catPreferences')}
-          description={t('syncBackup.catPreferencesDesc')}
-          htmlFor="e2ee-cat-preferences"
-          anchor="syncBackup.catPreferences"
-        >
-          <Switch
-            id="e2ee-cat-preferences"
-            checked={status.categories.preferences}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('preferences', checked)}
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          label={t('syncBackup.catNetworkRoutes')}
-          description={t('syncBackup.catNetworkRoutesDesc')}
-          htmlFor="e2ee-cat-network-routes"
-          anchor="syncBackup.catNetworkRoutes"
-        >
-          <Switch
-            id="e2ee-cat-network-routes"
-            checked={status.categories.networkRoutes}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('networkRoutes', checked)}
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          label={t('syncBackup.catOfflineCache')}
-          description={t('syncBackup.catOfflineCacheDesc')}
-          htmlFor="e2ee-cat-offline-cache"
-          anchor="syncBackup.catOfflineCache"
-        >
-          <Switch
-            id="e2ee-cat-offline-cache"
-            checked={status.categories.offlineCache}
-            disabled={busy}
-            onCheckedChange={(checked) => toggleCategory('offlineCache', checked)}
-          />
-        </SettingsRow>
-      </SettingsGroup>
+            <div data-settings-notice="" className="pt-2">
+              <div
+                data-testid="e2ee-local-only-strip"
+                className="flex flex-col gap-1.5 rounded-lg bg-muted/40 px-3 py-2.5"
+              >
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t('syncBackup.localOnlyTitle')}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    t('syncBackup.localOnlyMailBodies'),
+                    t('syncBackup.localOnlyArchives'),
+                    t('syncBackup.localOnlyOauthTokens'),
+                    t('syncBackup.localOnlyAiHistory'),
+                    t('syncBackup.localOnlyWindowAndPaths'),
+                    t('syncBackup.localOnlyMcpAndStartup'),
+                  ].map((item) => (
+                    <span
+                      key={item}
+                      className="inline-flex items-center rounded-md bg-background/70 px-2 py-0.5 text-[11px] leading-tight text-muted-foreground"
+                    >
+                      {item}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </SettingsGroup>
+        )
+      })()}
 
       {/* Card 3: Encrypted `.mailxbak` Backup File (Desktop native dialogs / Web browser download & upload) */}
       <SettingsGroup title={t('syncBackup.backupFileSection')}>
@@ -1990,8 +2266,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
         open={providerModalKind !== null}
         onOpenChange={(open) => {
           if (!open && !saveProviderMutation.isPending) {
-            modalTestSeqRef.current += 1
-            setProviderModalKind(null)
+            closeProviderModal()
           }
         }}
       >
@@ -2014,6 +2289,36 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
 
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
             <div className="flex flex-col gap-3.5">
+              {/* Compact provider switcher inside the modal so users can switch storage backends cleanly */}
+              <div data-testid="e2ee-modal-provider-switcher" className="flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-foreground">
+                  {t('syncBackup.backendKindLabel')}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PROVIDER_BUTTONS.map(({ kind, key }) => {
+                    const active = modalForm.kind === kind
+                    return (
+                      <Button
+                        key={kind}
+                        type="button"
+                        variant={active ? 'secondary' : 'outline'}
+                        size="xs"
+                        disabled={saveProviderMutation.isPending || modalTestMutation.isPending}
+                        aria-pressed={active}
+                        className={cn(active && 'ring-1 ring-primary/35')}
+                        onClick={() => switchModalProvider(kind)}
+                      >
+                        {t(`syncBackup.${key}`)}
+                      </Button>
+                    )
+                  })}
+                </div>
+                {status.backend && modalForm.kind !== status.backend.kind && (
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {t('syncBackup.switchProviderHint')}
+                  </p>
+                )}
+              </div>
 
             {modalForm.kind === 'webdav' && (
               <>
@@ -2485,7 +2790,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
               </div>
             )}
 
-            {/* Sync Passphrase — explicit create vs existing vault mode (Scheme A) */}
+            {/* Sync Passphrase — explicit create vs existing vault mode, with 24-word recovery key entry */}
             {!isEditingSameUnlockedBackend && (
               <div className="flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-foreground">
@@ -2502,7 +2807,10 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                     setModalVaultMode(nextMode)
                     setModalValidationMessage(null)
                     setModalError(null)
-                    if (nextMode === 'existing') {
+                    if (nextMode === 'create') {
+                      setModalExistingAuthMode('passphrase')
+                      setModalRecoveryKey('')
+                    } else if (modalExistingAuthMode === 'passphrase') {
                       setModalPassphraseConfirm('')
                     }
                   }}
@@ -2510,19 +2818,72 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
               </div>
             )}
 
+            {!isEditingSameUnlockedBackend && modalVaultMode === 'existing' && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs font-medium text-foreground">
+                  {t('syncBackup.existingAuthModeLabel')}
+                </span>
+                <SettingsSegmentedControl
+                  ariaLabel={t('syncBackup.existingAuthModeLabel')}
+                  value={modalExistingAuthMode}
+                  options={[
+                    { value: 'passphrase', label: t('syncBackup.existingAuthPassphrase') },
+                    { value: 'recoveryKey', label: t('syncBackup.existingAuthRecoveryKey') },
+                  ]}
+                  onChange={(nextAuth) => {
+                    setModalExistingAuthMode(nextAuth)
+                    setModalValidationMessage(null)
+                    setModalError(null)
+                    if (nextAuth === 'passphrase') {
+                      setModalRecoveryKey('')
+                      setModalPassphraseConfirm('')
+                    }
+                  }}
+                />
+              </div>
+            )}
+
+            {modalUsingRecoveryKey && (
+              <ModalField
+                id="e2ee-modal-recovery-key"
+                label={t('syncBackup.recoveryKey')}
+                hint={t('syncBackup.resetPassphraseOriginHint')}
+              >
+                <textarea
+                  ref={modalRecoveryKeyInputRef}
+                  id="e2ee-modal-recovery-key"
+                  value={modalRecoveryKey}
+                  placeholder={t('syncBackup.recoveryKeyPlaceholder')}
+                  autoComplete="off"
+                  spellCheck={false}
+                  rows={3}
+                  className="w-full resize-none rounded-lg border border-input bg-transparent px-3 py-2 font-mono text-[13px] leading-relaxed outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  onChange={(e) => {
+                    setModalRecoveryKey(e.target.value)
+                    setModalValidationMessage(null)
+                    setModalError(null)
+                  }}
+                />
+              </ModalField>
+            )}
+
             <ModalField
               id="e2ee-modal-passphrase"
               label={
                 modalCreatingNewVault
                   ? t('syncBackup.modalPassphraseNewLabel')
-                  : t('syncBackup.passphraseLabel')
+                  : modalUsingRecoveryKey
+                    ? t('syncBackup.newPassphraseLabel')
+                    : t('syncBackup.passphraseLabel')
               }
               hint={
                 isEditingSameUnlockedBackend
                   ? t('syncBackup.modalPassphraseOptionalHint')
                   : modalCreatingNewVault
                     ? t('syncBackup.modalPassphraseNewHint')
-                    : t('syncBackup.modalPassphraseExistingHint')
+                    : modalUsingRecoveryKey
+                      ? t('syncBackup.modalPassphraseRecoveryHint')
+                      : t('syncBackup.modalPassphraseExistingHint')
               }
             >
               <Input
@@ -2533,7 +2894,9 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                 placeholder={
                   isEditingSameUnlockedBackend
                     ? t('syncBackup.modalPassphraseOptionalPlaceholder')
-                    : t('syncBackup.passphrasePlaceholder')
+                    : modalUsingRecoveryKey
+                      ? t('syncBackup.newPassphrasePlaceholder')
+                      : t('syncBackup.passphrasePlaceholder')
                 }
                 autoComplete="off"
                 onChange={(e) => {
@@ -2542,11 +2905,31 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                   setModalError(null)
                 }}
               />
+              {!isEditingSameUnlockedBackend &&
+                modalVaultMode === 'existing' &&
+                !modalUsingRecoveryKey && (
+                  <button
+                    type="button"
+                    className="self-start text-[11px] text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline"
+                    onClick={() => {
+                      setModalExistingAuthMode('recoveryKey')
+                      setModalValidationMessage(null)
+                      setModalError(null)
+                      queueMicrotask(() => modalRecoveryKeyInputRef.current?.focus())
+                    }}
+                  >
+                    {t('syncBackup.useRecoveryKeyInstead')}
+                  </button>
+                )}
             </ModalField>
-            {modalCreatingNewVault && (
+            {modalNeedsPassphraseConfirm && (
               <ModalField
                 id="e2ee-modal-passphrase-confirm"
-                label={t('syncBackup.confirmPassphraseLabel')}
+                label={
+                  modalUsingRecoveryKey
+                    ? t('syncBackup.confirmNewPassphraseLabel')
+                    : t('syncBackup.confirmPassphraseLabel')
+                }
               >
                 <Input
                   ref={modalConfirmPassphraseInputRef}
@@ -2781,7 +3164,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                   type="button"
                   variant="ghost"
                   disabled={saveProviderMutation.isPending}
-                  onClick={() => setProviderModalKind(null)}
+                  onClick={closeProviderModal}
                 >
                   {t('syncBackup.cancel')}
                 </Button>
@@ -2913,6 +3296,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
             setMergePreview(null)
             setMergeEnableSecrets(false)
             setPendingUnlockPassphrase('')
+            setPendingUnlockRecoveryKey('')
             setMergeError(null)
           }
         }}
@@ -2980,6 +3364,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                 setMergePreview(null)
                 setMergeEnableSecrets(false)
                 setPendingUnlockPassphrase('')
+                setPendingUnlockRecoveryKey('')
                 setMergeError(null)
               }}
             >
@@ -2991,6 +3376,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
               onClick={() =>
                 setupUnlockMutation.mutate({
                   pass: pendingUnlockPassphrase,
+                  recoveryKey: pendingUnlockRecoveryKey || undefined,
                   strategy: mergeStrategy,
                   enableSecrets: mergeEnableSecrets,
                 })
@@ -3103,6 +3489,21 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                 </p>
               )}
             </ModalField>
+            <button
+              type="button"
+              className="self-start text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline"
+              onClick={() => {
+                setChangePassOpen(false)
+                setCurrentPass('')
+                setNextPass('')
+                setNextPassConfirm('')
+                setChangePassError(null)
+                setResetPassError(null)
+                setResetPassOpen(true)
+              }}
+            >
+              {t('syncBackup.useRecoveryKeyInstead')}
+            </button>
           </div>
           <DialogFooter>
             <Button
@@ -3178,12 +3579,21 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
                 <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
                   {t('syncBackup.recoveryKeyWarning')}
                 </p>
-                <div
+                <ol
                   data-testid="e2ee-recovery-words"
-                  className="max-h-56 overflow-y-auto rounded-lg bg-muted/50 px-3 py-2.5 font-mono text-[13px] leading-relaxed break-words select-all"
+                  className="grid max-h-60 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg bg-muted/50 p-2.5 font-mono text-[13px] select-all sm:grid-cols-4"
                 >
-                  {recoveryWords.join(' ')}
-                </div>
+                  {recoveryWords.map((word, idx) => (
+                    <li
+                      key={`${idx}-${word}`}
+                      data-index={idx + 1}
+                      className="flex items-baseline gap-1.5 rounded-md bg-background/80 px-2 py-1 text-foreground ring-1 ring-border/50 before:font-sans before:text-[10px] before:text-muted-foreground before:content-[attr(data-index)_'.']"
+                    >
+                      <span>{word}</span>
+                      {idx < recoveryWords.length - 1 ? <span className="sr-only">{' '}</span> : null}
+                    </li>
+                  ))}
+                </ol>
                 <p className="text-xs text-muted-foreground">
                   {t('syncBackup.recoveryKeyWordCount', { count: recoveryWords.length })}
                 </p>
@@ -3356,7 +3766,7 @@ export function SyncBackupPane({ client }: { client: MailxClient }) {
               type="button"
               disabled={
                 resetPassMutation.isPending ||
-                resetRecoveryKey.trim().length === 0 ||
+                normalizeRecoveryKeyInput(resetRecoveryKey).length === 0 ||
                 resetNextPass.length === 0 ||
                 resetNextPass !== resetNextPassConfirm
               }

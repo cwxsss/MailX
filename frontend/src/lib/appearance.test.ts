@@ -22,6 +22,8 @@ afterEach(() => {
   localStorage.clear()
   root().className = ''
   root().removeAttribute('style')
+  delete root().dataset.translucent
+  delete root().dataset.opaqueCanvas
   delete root().dataset.appIcon
 })
 
@@ -60,6 +62,17 @@ describe('font families', () => {
 })
 
 describe('applyAppearance', () => {
+  it('restores an opaque canvas without losing the native material capability', () => {
+    root().dataset.translucent = ''
+    cacheAppearance({ ...DEFAULT_APPEARANCE, windowTranslucency: false })
+    applyAppearance(cachedAppearance())
+    expect(root()).toHaveAttribute('data-opaque-canvas')
+    expect(root()).toHaveAttribute('data-translucent')
+    applyAppearance(DEFAULT_APPEARANCE)
+    expect(root()).not.toHaveAttribute('data-opaque-canvas')
+    expect(root()).toHaveAttribute('data-translucent')
+  })
+
   it('applies the theme, accent, font and clamped interface size, and resets them', () => {
     applyAppearance({ ...DEFAULT_APPEARANCE, theme: 'dark', appIcon: 'light', accentColor: '#facc15', interfaceFont: 'Georgia', interfaceFontSize: 18, mailFontSize: 16 })
     expect(root()).toHaveClass('dark')
@@ -115,9 +128,15 @@ describe('applyAppearance', () => {
 
 describe('first-paint cache', () => {
   it('round-trips, migrates legacy fontSize presets, and tolerates corrupt or out-of-range data', () => {
-    const appearance = { ...DEFAULT_APPEARANCE, theme: 'light' as const, appIcon: 'light' as const, interfaceFont: 'Georgia', interfaceFontSize: 18, mailFontSize: 15, attachmentPosition: 'top' as const, listDividers: true, threadExpand: 'unreadAndLatest' as const, collapseLongThreads: false, foldQuotedReplies: false, groupByDate: false, weekStartsOn: 'sunday' as const, sidebarMotion: 'selection' as const, sidebarFolderStyle: 'compact' as const }
+    const appearance = { ...DEFAULT_APPEARANCE, theme: 'light' as const, appIcon: 'light' as const, interfaceFont: 'Georgia', interfaceFontSize: 18, mailFontSize: 15, attachmentPosition: 'top' as const, listDividers: true, threadExpand: 'unreadAndLatest' as const, collapseLongThreads: false, foldQuotedReplies: 'conversationOnly' as const, groupByDate: false, weekStartsOn: 'sunday' as const, sidebarMotion: 'selection' as const, sidebarFolderStyle: 'compact' as const }
     cacheAppearance(appearance)
     expect(cachedAppearance()).toEqual(appearance)
+
+    // Migrates legacy boolean foldQuotedReplies cache values from v0.9.15.
+    localStorage.setItem('mailx.appearance', '{"foldQuotedReplies":false}')
+    expect(cachedAppearance().foldQuotedReplies).toBe('never')
+    localStorage.setItem('mailx.appearance', '{"foldQuotedReplies":true}')
+    expect(cachedAppearance().foldQuotedReplies).toBe('always')
 
     localStorage.setItem('mailx.appearance', '{"fontSize":"large"}')
     expect(cachedAppearance()).toEqual({ ...DEFAULT_APPEARANCE, interfaceFontSize: 17, mailFontSize: 16 })

@@ -2,6 +2,8 @@
 //! route, and with which credentials. Built inside core only; nothing here is
 //! ever returned to a frontend.
 
+use std::sync::Arc;
+
 use super::model::{AuthRecord, TrustEndpoint};
 use super::types::{Account, ConnectionConfig, CredentialTrust, RouteConfig};
 use super::{AccountService, validate_uuid};
@@ -24,12 +26,15 @@ use crate::storage::import_export::{FolderExportData, LocalExportRow, LocalImpor
 use crate::storage::proxy_endpoint;
 use crate::sync::folders::FolderRecord;
 use crate::sync::headers::MessageRecord;
+use crate::sync::sign_in::SignInGate;
 
 #[derive(Debug)]
 pub(crate) struct SyncPlan {
+    pub account_id: String,
     pub mailbox_source_id: String,
     pub login: ImapLogin,
     pub route: NetRoute,
+    pub sign_in: Arc<SignInGate>,
 }
 
 pub(crate) struct SyncIdentity {
@@ -293,6 +298,7 @@ impl AccountService {
         route.image_proxy_dns = false;
 
         Ok(SyncPlan {
+            account_id: account.id.clone(),
             mailbox_source_id: account.mailbox_source_id.clone(),
             login: ImapLogin {
                 host: imap.host.clone(),
@@ -303,6 +309,7 @@ impl AccountService {
                 trusted_certificate: imap.certificate_pin(),
             },
             route,
+            sign_in: self.sign_ins.gate(&account.id, account.revision),
         })
     }
 

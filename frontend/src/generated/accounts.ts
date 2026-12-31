@@ -1,6 +1,6 @@
 // Generated from Rust by `cargo run -p mailx-core --example export_types`. Do not edit.
 
-export type ErrorCode = "validation" | "notFound" | "conflict" | "idempotencyConflict" | "draftLocked" | "senderUnavailable" | "forbidden" | "alreadySending" | "confirmationRequired" | "authoritativeDestroyConfirmationRequired" | "alreadyDeleting" | "alreadyMoving" | "bodyNotCached" | "bodyFetchFailed" | "attachmentTooLarge" | "tooManyAttachments" | "unsupportedImage" | "attachmentOpenFailed" | "unsupported" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "authentication" | "signInRequired" | "providerPolicy" | "credentialUntrusted" | "credentialMissing" | "protocol" | "folderUnavailable" | "folderAlreadyExists" | "folderRejected" | "oauthNetwork" | "oauthProxy" | "oauthTls" | "oauthRateLimited" | "oauthServerUnavailable" | "oauthTimeout" | "oauthAuthorizationDenied" | "oauthSessionExpired" | "oauthInvalidResponse" | "oauthReauthorizationRequired" | "oauthMailboxRefused" | "oauthMailboxNetwork" | "oauthMailboxProxy" | "oauthMailboxTls" | "oauthMailboxTimeout" | "oauthUsePersonalEntry" | "oauthUseOrganizationEntry" | "translationNotConfigured" | "translationConsentRequired" | "translationKeyRejected" | "translationQuotaExceeded" | "translationRateLimited" | "translationNetwork" | "translationProxy" | "translationTimeout" | "translationUnavailable" | "translationInvalidResponse" | "translationLanguageUnsupported" | "translationTooLarge" | "translationCancelled" | "aiNotConfigured" | "aiKeyRejected" | "aiQuotaExceeded" | "aiModelNotFound" | "aiContextTooLong" | "aiToolsUnsupported" | "aiRateLimited" | "aiRequestRejected" | "aiUnavailable" | "aiNetwork" | "aiProxy" | "aiTimeout" | "aiInvalidResponse" | "assistantDisabled" | "assistantBusy" | "assistantContextFull" | "syncNotConfigured" | "syncLocked" | "syncPassphraseInvalid" | "syncRecoveryKeyInvalid" | "syncRecoveryKeyVaultMismatch" | "syncVaultIncompatible" | "syncCorruptData" | "syncRemoteConflict" | "syncAuthFailed" | "syncResourceNotFound" | "syncDirectoryMissing" | "syncNetwork" | "syncProxy" | "syncTls" | "syncCertificate" | "syncTimeout" | "syncUnavailable" | "openPgpNoKeys" | "openPgpKeyTooLarge" | "openPgpPassphraseRequired" | "openPgpWrongPassphrase" | "openPgpNoSecretKey" | "openPgpDecryptFailed" | "openPgpLookupFailed" | "openPgpRecipientKeyMissing" | "openPgpSenderKeyMissing" | "storageUnavailable" | "storageCorrupt" | "storageIncompatible" | "alreadyOpen" | "secretStoreLocked" | "secretStoreUnavailable" | "secretMissing" | "coreNotReady" | "internal";
+export type ErrorCode = "validation" | "notFound" | "conflict" | "idempotencyConflict" | "draftLocked" | "senderUnavailable" | "forbidden" | "alreadySending" | "confirmationRequired" | "authoritativeDestroyConfirmationRequired" | "alreadyDeleting" | "alreadyMoving" | "bodyNotCached" | "bodyFetchFailed" | "attachmentTooLarge" | "tooManyAttachments" | "unsupportedImage" | "attachmentOpenFailed" | "unsupported" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "authentication" | "signInRequired" | "serverBusy" | "providerPolicy" | "credentialUntrusted" | "credentialMissing" | "protocol" | "folderUnavailable" | "folderAlreadyExists" | "folderRejected" | "oauthNetwork" | "oauthProxy" | "oauthTls" | "oauthRateLimited" | "oauthServerUnavailable" | "oauthTimeout" | "oauthAuthorizationDenied" | "oauthSessionExpired" | "oauthInvalidResponse" | "oauthReauthorizationRequired" | "oauthMailboxRefused" | "oauthMailboxNetwork" | "oauthMailboxProxy" | "oauthMailboxTls" | "oauthMailboxTimeout" | "oauthUsePersonalEntry" | "oauthUseOrganizationEntry" | "translationNotConfigured" | "translationConsentRequired" | "translationKeyRejected" | "translationQuotaExceeded" | "translationRateLimited" | "translationNetwork" | "translationProxy" | "translationTimeout" | "translationUnavailable" | "translationInvalidResponse" | "translationLanguageUnsupported" | "translationTooLarge" | "translationCancelled" | "aiNotConfigured" | "aiKeyRejected" | "aiQuotaExceeded" | "aiModelNotFound" | "aiContextTooLong" | "aiToolsUnsupported" | "aiRateLimited" | "aiRequestRejected" | "aiUnavailable" | "aiNetwork" | "aiProxy" | "aiTimeout" | "aiInvalidResponse" | "assistantDisabled" | "assistantBusy" | "assistantContextFull" | "syncNotConfigured" | "syncLocked" | "syncPassphraseInvalid" | "syncRecoveryKeyInvalid" | "syncRecoveryKeyVaultMismatch" | "syncVaultIncompatible" | "syncCorruptData" | "syncRemoteConflict" | "syncAuthFailed" | "syncResourceNotFound" | "syncDirectoryMissing" | "syncNetwork" | "syncProxy" | "syncTls" | "syncCertificate" | "syncTimeout" | "syncUnavailable" | "openPgpNoKeys" | "openPgpKeyTooLarge" | "openPgpPassphraseRequired" | "openPgpWrongPassphrase" | "openPgpNoSecretKey" | "openPgpDecryptFailed" | "openPgpLookupFailed" | "openPgpRecipientKeyMissing" | "openPgpSenderKeyMissing" | "storageUnavailable" | "storageCorrupt" | "storageIncompatible" | "alreadyOpen" | "secretStoreLocked" | "secretStoreUnavailable" | "secretMissing" | "coreNotReady" | "internal";
 
 export type AppError = { code: ErrorCode, message: string, field: string | null,
 /**
@@ -354,7 +354,7 @@ export type ConnectionVerificationStatus = "verified" | "failed";
 
 export type ConnectionVerificationStage = "configuration" | "connection" | "tls" | "authentication" | "mailbox" | "complete";
 
-export type ConnectionVerificationCode = "credentialUntrusted" | "credentialMissing" | "secretStore" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "authentication" | "providerPolicy" | "authUnavailable" | "protocol" | "cancelled" | "unsupported" | "configuration";
+export type ConnectionVerificationCode = "credentialUntrusted" | "credentialMissing" | "secretStore" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "authentication" | "serverBusy" | "providerPolicy" | "authUnavailable" | "protocol" | "cancelled" | "unsupported" | "configuration";
 
 export type CertificateProblem = "nameMismatch" | "expired" | "notYetValid" | "untrustedIssuer" | "revoked" | "badSignature" | "wrongPurpose" | "other";
 
@@ -1389,7 +1389,7 @@ export type VerificationCodeCopyOutcome = { emailId: string, accountId: string, 
 
 export type SyncPhase = "syncing" | "idle" | "failed";
 
-export type SyncFailureCode = "authentication" | "signInRequired" | "providerPolicy" | "credentialUntrusted" | "credentialMissing" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "unsupported" | "protocol" | "folderUnavailable" | "flagsIncomplete" | "storage";
+export type SyncFailureCode = "authentication" | "signInRequired" | "serverBusy" | "providerPolicy" | "credentialUntrusted" | "credentialMissing" | "network" | "proxy" | "tls" | "certificate" | "timeout" | "unsupported" | "protocol" | "folderUnavailable" | "flagsIncomplete" | "storage";
 
 export type SyncFailure = { code: SyncFailureCode, message: string,
 /**
@@ -1456,6 +1456,8 @@ export type WeekStartsOn = "sunday" | "monday" | "tuesday" | "wednesday" | "thur
 
 export type ConversationMode = "readerOnly" | "listAndReader" | "off";
 
+export type QuoteFoldMode = "always" | "conversationOnly" | "never";
+
 export type ThreadOrder = "oldestFirst" | "newestFirst";
 
 export type ThreadExpand = "all" | "unreadAndLatest";
@@ -1464,7 +1466,7 @@ export type SidebarMotion = "full" | "selection" | "off";
 
 export type SidebarFolderStyle = "standard" | "compact";
 
-export type AppearanceSettings = { theme: ThemeMode, appIcon: AppIcon,
+export type AppearanceSettings = { theme: ThemeMode, appIcon: AppIcon, windowTranslucency: boolean,
 /**
  * `""` or a lowercase `#rrggbb` color.
  */
@@ -1518,9 +1520,9 @@ threadExpand: ThreadExpand,
  */
 collapseLongThreads: boolean,
 /**
- * Fold trailing quoted messages in received replies behind a toggle.
+ * Where trailing quoted messages in received replies are folded behind a toggle.
  */
-foldQuotedReplies: boolean, groupByDate: boolean, weekStartsOn: WeekStartsOn,
+foldQuotedReplies: QuoteFoldMode, groupByDate: boolean, weekStartsOn: WeekStartsOn,
 /**
  * Interactive motion level for the sidebar and folded icon rail.
  */
@@ -1732,6 +1734,8 @@ excludedAccounts: Array<string>,
  */
 includeReminders?: boolean, };
 
+export type NowAmbientMode = "full" | "static" | "off";
+
 export type NowArrangement = "auto" | "fixed";
 
 export type NowSettings = { arrangement: NowArrangement,
@@ -1742,7 +1746,15 @@ order: Array<string>,
 /**
  * Module ids that are never shown.
  */
-hidden: Array<string>, };
+hidden: Array<string>,
+/**
+ * Backdrop animation mode (`full`, `static`, or `off`).
+ */
+ambientMode?: NowAmbientMode,
+/**
+ * Registered ambient scene id; empty string means the default (`auto`).
+ */
+ambientScene?: string, };
 
 export type ComposeOpenMode = "window" | "floating" | "inline";
 
@@ -2045,7 +2057,7 @@ localOnlyStars: number, };
 
 export type MailChangeSource = "user" | "mcp" | "ai";
 
-export type MailStateChangeKind = "flags" | "archive" | "unarchive" | "undoArchive" | "setAside" | "unsetAside" | "undoSetAside" | "snooze" | "unsnooze" | "undoSnooze" | "snoozeAwakened" | "watchReply" | "unwatchReply" | "undoWatchReply" | "reminderDue" | "reminderDismissed" | "senderRule" | "tags" | "categories" | "rules";
+export type MailStateChangeKind = "flags" | "archive" | "unarchive" | "undoArchive" | "setAside" | "unsetAside" | "undoSetAside" | "snooze" | "unsnooze" | "undoSnooze" | "snoozeAwakened" | "watchReply" | "unwatchReply" | "undoWatchReply" | "reminderDue" | "reminderDismissed" | "senderRule" | "tags" | "categories" | "rules" | "actionItems";
 
 export type MailStateChanged = { accountIds: Array<string>, emailIds: Array<string>, source: MailChangeSource, kind: MailStateChangeKind, changedCount: number,
 /**
@@ -3629,11 +3641,13 @@ export type FinishedReason = "stop" | "limit" | "length";
 
 export type ToolStatus = "running" | "done" | "failed" | "denied";
 
-export type ToolUndo = { "type": "archive", token: string, } | { "type": "setAside", token: string, } | { "type": "flags", restore: Array<FlagRestore>, } | { "type": "tags", restore: Array<TagRestore>, };
+export type ToolUndo = { "type": "archive", token: string, } | { "type": "setAside", token: string, } | { "type": "snooze", token: string, } | { "type": "watchReply", token: string, } | { "type": "remindersDismiss", snoozeToken: string | null, watchReplyToken: string | null, awaitingReplyEmailIds: Array<string>, } | { "type": "flags", restore: Array<FlagRestore>, } | { "type": "tags", restore: Array<TagRestore>, } | { "type": "actionItems", restore: Array<ActionItemStatusRestore>, } | { "type": "move", batchId: string | null, undoUntil: string | null, emailIds: Array<string>, sourceFolderId: string, };
 
 export type FlagRestore = { emailId: string, isRead: boolean | null, isStarred: boolean | null, };
 
 export type TagRestore = { emailId: string, addTagIds: Array<string>, removeTagIds: Array<string>, };
+
+export type ActionItemStatusRestore = { emailId: string, itemId: string, status: ActionItemStatus, };
 
 export type ConfirmAction = "send" | "cancelSend" | "organize" | "aiDraft" | "userDraft" | "rule";
 
@@ -3641,7 +3655,15 @@ export type ConfirmWarning = "newRecipient" | "notInConversation" | "hasAttachme
 
 export type ConfirmAttachment = { fileName: string, size: number, };
 
-export type OrganizeChange = { "type": "archive" } | { "type": "unarchive" } | { "type": "setAside" } | { "type": "unsetAside" } | { "type": "flags", isRead: boolean | null, isStarred: boolean | null, } | { "type": "tags", add: Array<string>, remove: Array<string>, } | { "type": "refresh" };
+export type OrganizeChange = { "type": "archive" } | { "type": "unarchive" } | { "type": "setAside" } | { "type": "unsetAside" } | { "type": "flags", isRead: boolean | null, isStarred: boolean | null, } | { "type": "tags", add: Array<string>, remove: Array<string>, } | { "type": "snooze",
+/**
+ * Normalized UTC RFC 3339 wake time, or `None` when unsnoozing.
+ */
+until: string | null, } | { "type": "watchReply",
+/**
+ * Normalized UTC RFC 3339 follow-up deadline, or `None` when canceling watch.
+ */
+dueAt: string | null, } | { "type": "dismissReminders" } | { "type": "actionItemStatus", status: ActionItemStatus, itemCount: number, } | { "type": "move", accountName?: string, accountAddress: string, sourceFolder: string, targetFolder: string, } | { "type": "saveToLocal", targetFolder: string, } | { "type": "createFolder", accountName?: string, accountAddress: string, parentFolder?: string, folderName: string, isLocal: boolean, } | { "type": "refresh" };
 
 export type ConfirmDraftChange = { "type": "create" } | { "type": "update", fields: Array<string>, } | { "type": "delete" } | { "type": "attachmentAdded", fileName: string, } | { "type": "attachmentRemoved", fileName: string, };
 
@@ -3833,9 +3855,19 @@ export type ConversationsChanged = { conversationId: string | null, change: Conv
 
 export type E2eeSyncCategories = { accounts: boolean,
 /**
- * Explicitly opt-in: syncs non-OAuth passwords and API keys as separate records.
+ * Saved contacts, contact groups, sender grouping rules, and suggestion suppressions.
+ */
+contacts: boolean,
+/**
+ * Explicitly opt-in: syncs non-OAuth passwords, API keys, and OpenPGP secret keys
+ * as separate encrypted records.
  */
 secrets: boolean, composeAssets: boolean, organize: boolean, preferences: boolean,
+/**
+ * OpenPGP public keys and per-sender encryption/signing defaults (secret keys
+ * sync only when `secrets` is also enabled).
+ */
+openpgp: boolean,
 /**
  * Explicitly opt-in: syncs global default network route and per-feature/account
  * proxy routes. Never syncs Sync & Backup's own transport route.
@@ -3864,9 +3896,9 @@ export type E2eeConnectionTestResult = { reachable: boolean, remoteVaultExists: 
 
 export type E2eeMergeStrategy = "merge" | "preferRemote" | "preferLocal";
 
-export type E2eeSetupOrUnlockRequest = { passphrase: string, confirmMerge: E2eeMergeStrategy | null, };
+export type E2eeSetupOrUnlockRequest = { passphrase: string, recoveryKey?: string, confirmMerge: E2eeMergeStrategy | null, };
 
-export type E2eeMergePreview = { vaultId: string, formatVersion: number, appVersion: string | null, sourceKind: E2eeDocumentSource | null, createdAtMs?: number, updatedAtMs: number, updatedByDevice: string, remoteAccountCount: number, remoteSignatureCount: number, remoteTemplateCount: number, remoteTagCount: number, remoteRuleCount: number, hasRemotePreferences: boolean, hasRemoteSecrets: boolean, passthroughRecordCount: number, duplicateAccountEmails: Array<string>, staleDeviceWarning: boolean, };
+export type E2eeMergePreview = { vaultId: string, formatVersion: number, appVersion: string | null, sourceKind: E2eeDocumentSource | null, createdAtMs?: number, updatedAtMs: number, updatedByDevice: string, remoteAccountCount: number, remoteSignatureCount: number, remoteTemplateCount: number, remoteTagCount: number, remoteRuleCount: number, remoteContactCount: number, remoteOpenpgpKeyCount: number, hasRemotePreferences: boolean, hasRemoteSecrets: boolean, passthroughRecordCount: number, duplicateAccountEmails: Array<string>, staleDeviceWarning: boolean, };
 
 export type E2eeSetupOrUnlockOutcome = { "state": "ready", status: E2eeSyncStatus, createdNewVault: boolean, recoveryKey?: E2eeRecoveryKey, } | { "state": "needsMergeConfirmation", preview: E2eeMergePreview, };
 

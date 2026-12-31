@@ -3,7 +3,7 @@
 use super::*;
 use crate::accounts::sync_plan::tests::{config, connection_update};
 use crate::events::{CoreEvent, NewMail};
-use crate::imap::{FolderStatus, ImapLogin};
+use crate::imap::{self, FolderStatus, ImapLogin};
 use crate::mail::{EmailListQuery, FolderRole};
 use crate::secrets::{SecretValue, test_support::MemorySecrets};
 use crate::sync::cadence::{Activity, Cadence};
@@ -12,6 +12,9 @@ use crate::sync::messages::FolderMemory;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+#[path = "connection_tests.rs"]
+mod connections;
 
 struct Fixture {
     _directory: TempDir,
@@ -81,6 +84,7 @@ fn fixture_with(account_config: serde_json::Value, role: FolderRole) -> Fixture 
         offline_notifier: Mutex::new(None),
         writer_wakers: Mutex::new(HashMap::new()),
         pending_single_shot_auth: Mutex::new(HashMap::new()),
+        sign_ins: crate::accounts::lock_service(&service).sign_ins.clone(),
         events: Arc::new(move |event: &CoreEvent| match event {
             CoreEvent::Sync(state) => observed.lock().unwrap().push(state.clone()),
             CoreEvent::NewMail(mail) => arrived.lock().unwrap().push(mail.clone()),
@@ -302,6 +306,8 @@ async fn run_with(
         .shared
         .announce(
             &fixture.token,
+            &targets[0].0,
+            round.stored,
             round.arrivals,
             round.rule_effects.suppress_notification_ids,
         )
@@ -1352,6 +1358,14 @@ async fn every_completed_folder_rejection_continues_on_the_same_connection() {
         };
         if fallback {
             inbox[index + 1].1 = "{tag} NO private rejected contents\r\n".into();
+        }
+        if rejected_step == 4 {
+            // A rejected flags FETCH probes UID SEARCH on the same connection to
+            // distinguish an expunged UID from a genuine folder rejection.
+            inbox.push((
+                "UID SEARCH UID 2".into(),
+                "* SEARCH 2\r\n{tag} OK\r\n".into(),
+            ));
         }
         script.extend(inbox);
         script.extend(folder_commands("Later", 21, &[2]));
@@ -2467,20 +2481,84 @@ async fn quiet_background_rounds_keep_configured_interval_without_exponential_ba
     assert_eq!(background(&cadence), Some(Duration::from_secs(60)));
 }
 
+/// Keeps what would go into the diagnostic log.
+#[derive(Default)]
+struct Capture(Arc<Mutex<Vec<crate::diagnostics::DiagnosticEvent>>>);
+
+impl crate::events::EventSink for Capture {
+    fn emit(&self, _: &CoreEvent) {}
+    fn diagnostics(&self) -> Option<crate::diagnostics::DiagnosticSink> {
+        let records = self.0.clone();
+        Some(Arc::new(move |event| records.lock().unwrap().push(event)))
+    }
+}
+
+#[tokio::test]
+async fn the_log_counts_stored_mail_and_what_kept_it_quiet() {
+    use crate::diagnostics::DiagnosticEvent;
+
+    let mut fixture = fixture();
+    let capture = Arc::new(Capture::default());
+    Arc::get_mut(&mut fixture.shared).unwrap().events = capture.clone();
+    let logged = || {
+        std::mem::take(&mut *capture.0.lock().unwrap())
+            .into_iter()
+            .filter(|event| matches!(event, DiagnosticEvent::NewMail { .. }))
+            .map(|event| {
+                let mut value = serde_json::to_value(event).unwrap();
+                let fields = value.as_object_mut().unwrap();
+                assert!(fields.remove("account").unwrap().is_u64());
+                assert!(fields.remove("folder").unwrap().is_u64());
+                value
+            })
+            .collect::<Vec<_>>()
+    };
+    let now = chrono::Utc::now();
+
+    // A first round has nothing to compare with.
+    let mut first = commands(21, &[2, 5]);
+    add_headers(&mut first, &[(2, "Old"), (5, "Older")]);
+    run(&fixture, first, true).await.unwrap();
+    assert_eq!(
+        logged(),
+        [json!({
+            "event": "new_mail", "backend": "imap", "inbox": true, "baseline": true,
+            "stored": 2, "not_newer": 0, "already_read": 0, "too_old": 0, "other": 0,
+            "withheld": 0, "muted": 0, "announced": 0,
+        })]
+    );
+
+    // 4 turns up below the newest known UID; 6 is new, 7 was read on another
+    // device and 8 was sent days ago.
+    let mut second = commands(21, &[2, 4, 5, 6, 7, 8]);
+    second.push(fetched(&[
+        header_with(4, "Out of order", "", now),
+        header_with(6, "Fresh", "", now),
+        header_with(7, "Read on phone", "\\Seen", now),
+        header_with(8, "Stale", "", now - chrono::Duration::days(3)),
+    ]));
+    second.push(flags_of(&[2, 5]));
+    run(&fixture, second, true).await.unwrap();
+    assert_eq!(
+        logged(),
+        [json!({
+            "event": "new_mail", "backend": "imap", "inbox": true, "baseline": false,
+            "stored": 4, "not_newer": 1, "already_read": 1, "too_old": 1, "other": 0,
+            "withheld": 0, "muted": 0, "announced": 1,
+        })]
+    );
+
+    // A round that stores nothing leaves no line.
+    let mut third = commands(21, &[2, 4, 5, 6, 7, 8]);
+    third.push(flags_of(&[2, 4, 5, 6, 7, 8]));
+    run(&fixture, third, true).await.unwrap();
+    assert!(logged().is_empty());
+}
+
 #[tokio::test]
 async fn a_refresh_wakes_a_worker_waiting_out_its_backoff() {
-    use crate::diagnostics::{DiagnosticEvent, DiagnosticSink};
-    use crate::events::EventSink;
+    use crate::diagnostics::{DiagnosticEvent, ImapLoginChannel, ImapLoginReason, ImapLoginStage};
 
-    #[derive(Default)]
-    struct Capture(Arc<Mutex<Vec<DiagnosticEvent>>>);
-    impl EventSink for Capture {
-        fn emit(&self, _: &CoreEvent) {}
-        fn diagnostics(&self) -> Option<DiagnosticSink> {
-            let records = self.0.clone();
-            Some(Arc::new(move |event| records.lock().unwrap().push(event)))
-        }
-    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -2530,6 +2608,12 @@ async fn a_refresh_wakes_a_worker_waiting_out_its_backoff() {
     let _ = worker.await;
     let records = diagnostics.0.lock().unwrap();
     let [
+        DiagnosticEvent::ImapLoginFailure {
+            account,
+            channel: ImapLoginChannel::Sync,
+            stage: ImapLoginStage::Connect,
+            reason: ImapLoginReason::Network,
+        },
         DiagnosticEvent::SyncFailure {
             context: first,
             code: SyncFailureCode::Network,
@@ -2541,6 +2625,7 @@ async fn a_refresh_wakes_a_worker_waiting_out_its_backoff() {
     else {
         panic!("expected a network failure followed by a retry, got {records:?}")
     };
+    assert_eq!(*account, first.account);
     assert_eq!(first.account, next.account);
     assert_ne!(first.round, next.round);
     assert!(woken.is_ok(), "the worker kept waiting out its backoff");
@@ -3405,7 +3490,9 @@ async fn backfill_yields_immediately_to_pending_hot_wake() {
 
     let wake = SyncWake::default();
     wake.notify();
-    let turn = super::super::backfill::run_budgeted(&fixture.shared, &fixture.token, &wake).await;
+    let turn =
+        super::super::backfill::run_budgeted(&fixture.shared, &fixture.token, &wake, &mut None)
+            .await;
     assert_eq!(turn, super::super::backfill::BackfillTurn::Interrupted);
     let tasks = fixture.service.lock().unwrap().backfill_tasks().unwrap();
     assert_eq!(tasks.len(), 1);
@@ -3542,6 +3629,7 @@ async fn ews_backfill_paginates_cursor_before_and_completes() {
         offline_notifier: Mutex::new(None),
         writer_wakers: Mutex::new(HashMap::new()),
         pending_single_shot_auth: Mutex::new(HashMap::new()),
+        sign_ins: crate::accounts::lock_service(&service).sign_ins.clone(),
         events,
     });
     let token = WorkerToken {
@@ -4728,4 +4816,208 @@ async fn imap_unhidden_history_respects_user_cancelled_and_paused_backfill() {
             crate::sync::backfill::BackfillPhase::Running
         );
     }
+}
+
+#[tokio::test]
+async fn flag_refresh_recovers_from_rejected_fetch_when_expunged_uid_is_confirmed_absent() {
+    let fixture = fixture();
+    let old_time = chrono::Utc::now() - chrono::Duration::days(90);
+    let recent_time = chrono::Utc::now() - chrono::Duration::hours(2);
+
+    // Round 1: UID 200 is inside the 30-day window; UID 50 is 90 days old and starred.
+    let mut first = authenticate_commands();
+    first.extend([
+        (
+            "STATUS ".into(),
+            "* STATUS INBOX (MESSAGES 2 UNSEEN 0 UIDNEXT 201 UIDVALIDITY 21)\r\n{tag} OK\r\n"
+                .into(),
+        ),
+        (
+            "EXAMINE ".into(),
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 21] ok\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH SINCE ".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH FLAGGED".into(),
+            "* SEARCH 50\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID FETCH 50,200 (UID FLAGS INTERNALDATE".into(),
+            format!(
+                "{}{}{}",
+                header_with(200, "Recent", "\\Seen", recent_time),
+                header_with(50, "Old Star", "\\Seen \\Flagged", old_time),
+                "{tag} OK headers\r\n"
+            ),
+        ),
+    ]);
+    run(&fixture, first, true).await.unwrap();
+
+    // Round 2: UID 50 has been expunged remotely, and the server (like Feishu / go-imap)
+    // replies with tagged NO to `UID FETCH 50,200 (UID FLAGS)`. Reconcile via
+    // `UID SEARCH UID 50,200`, mark UID 50 deleted, and refresh UID 200's flags.
+    let mut second = authenticate_commands();
+    second.extend([
+        (
+            "STATUS ".into(),
+            "* STATUS INBOX (MESSAGES 1 UNSEEN 0 UIDNEXT 201 UIDVALIDITY 21)\r\n{tag} OK\r\n"
+                .into(),
+        ),
+        (
+            "EXAMINE ".into(),
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 21] ok\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH SINCE ".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH FLAGGED".into(),
+            "* SEARCH\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID FETCH 50,200 (UID FLAGS)".into(),
+            "{tag} NO message does not exist\r\n".into(),
+        ),
+        (
+            "UID SEARCH UID 50,200".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID FETCH 200 (UID FLAGS)".into(),
+            "* 1 FETCH (UID 200 FLAGS (\\Seen \\Flagged))\r\n{tag} OK\r\n".into(),
+        ),
+    ]);
+    run(&fixture, second, true).await.unwrap();
+
+    let all = fixture
+        .service
+        .lock()
+        .unwrap()
+        .list_emails(&EmailListQuery::default())
+        .unwrap();
+    assert_eq!(all.items.len(), 1);
+    assert_eq!(all.items[0].subject, "Recent");
+    assert!(all.items[0].is_starred);
+
+    // Round 3: Genuine tagged NO when all requested UIDs still exist must still fail.
+    let mut third = authenticate_commands();
+    third.extend([
+        (
+            "STATUS ".into(),
+            "* STATUS INBOX (MESSAGES 1 UNSEEN 0 UIDNEXT 201 UIDVALIDITY 21)\r\n{tag} OK\r\n"
+                .into(),
+        ),
+        (
+            "EXAMINE ".into(),
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 21] ok\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH SINCE ".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID SEARCH FLAGGED".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "UID FETCH 200 (UID FLAGS)".into(),
+            "{tag} NO temporary folder restriction\r\n".into(),
+        ),
+        (
+            "UID SEARCH UID 200".into(),
+            "* SEARCH 200\r\n{tag} OK\r\n".into(),
+        ),
+    ]);
+    let err = run(&fixture, third, true).await.unwrap_err();
+    assert!(
+        matches!(err, SyncError::Imap(ImapError::Rejected)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_sync_disconnect_classifies_as_network_failure_rather_than_protocol() {
+    use crate::diagnostics::{DiagnosticEvent, DiagnosticSink};
+
+    let fixture = fixture();
+    let targets = replace_targets(&fixture, &[("INBOX", true)]);
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink: DiagnosticSink = {
+        let records = records.clone();
+        Arc::new(move |event| records.lock().unwrap().push(event))
+    };
+
+    let mut first = authenticate_commands();
+    first.extend([
+        (
+            "STATUS \"INBOX\" ".into(),
+            "* STATUS INBOX (MESSAGES 1 UNSEEN 0 UIDNEXT 10 UIDVALIDITY 21)\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "EXAMINE ".into(),
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 21] ok\r\n{tag} OK\r\n".into(),
+        ),
+        ("UID SEARCH SINCE ".into(), "* BYE going away\r\n".into()),
+    ]);
+    let (session, server) = scripted_session(first).await;
+
+    let mut resumed = authenticate_commands();
+    resumed.extend([
+        (
+            "STATUS \"INBOX\" ".into(),
+            "* STATUS INBOX (MESSAGES 1 UNSEEN 0 UIDNEXT 10 UIDVALIDITY 21)\r\n{tag} OK\r\n".into(),
+        ),
+        (
+            "EXAMINE ".into(),
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 21] ok\r\n{tag} OK\r\n".into(),
+        ),
+        ("UID SEARCH SINCE ".into(), String::new()),
+    ]);
+    let mut remaining = Some(resumed);
+    let resume_server = Arc::new(Mutex::new(None));
+
+    let diagnostics = crate::sync::diagnostics::RoundDiagnostics::new(sink.clone(), &fixture.token);
+    let result = sync_targets(
+        &fixture.shared,
+        &fixture.token,
+        targets,
+        session,
+        &mut FolderMemory::new(),
+        Some(&diagnostics),
+        || {
+            let script = remaining.take();
+            let resume_server = resume_server.clone();
+            async move {
+                match script {
+                    Some(script) => {
+                        let (session, server) = scripted_session(script).await;
+                        *resume_server.lock().unwrap() = Some(server);
+                        Ok(session)
+                    }
+                    None => Err(ImapError::Net(NetError::Connect("refused".into()))),
+                }
+            }
+        },
+    )
+    .await;
+    let Outcome::Partial(failure) = result else {
+        panic!("expected Outcome::Partial");
+    };
+    assert_eq!(failure.code, SyncFailureCode::Network);
+    assert!(failure.will_retry);
+    server.await.unwrap();
+    let server = resume_server.lock().unwrap().take().unwrap();
+    server.await.unwrap();
+
+    let records = records.lock().unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|event| matches!(event, DiagnosticEvent::SyncFolderFailure { .. })),
+        "mid-sync disconnect must not be logged as a protocol/folder failure: {records:?}"
+    );
 }

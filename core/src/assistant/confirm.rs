@@ -12,7 +12,10 @@ use super::types::{
 };
 use crate::{
     AppError, DraftOrigin, ErrorCode, MailxCore, RunMailRuleRequest,
-    tools::{Grant, rules as rule_tools},
+    accounts::backend::MailBackend,
+    mail::{FolderOrigin, FolderRole, action_items::ActionItemStatus},
+    storage::folders::validate_folder_segment_name,
+    tools::{Grant, organize as organize_tools, reminders as reminder_tools, rules as rule_tools},
 };
 
 /// Characters of the body shown on a send confirmation.
@@ -90,7 +93,14 @@ pub(crate) fn build(
         "mail_flags"
         | "mail_archive"
         | "mail_set_aside"
+        | "mail_move"
+        | "mail_folder_create"
+        | "mail_save_to_local"
         | "mail_tags"
+        | "mail_snooze"
+        | "mail_watch_reply"
+        | "reminders_dismiss"
+        | "action_item_set_status"
         | "accounts_refresh_sync" => (
             ConfirmAction::Organize,
             organize_details(core, grant, tool, arguments)?,
@@ -327,6 +337,349 @@ fn organize_details(
                 remove: resolve_labels("removeTags"),
             }
         }
+        "mail_snooze" => {
+            let until = match arguments.get("snoozedUntil") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(
+                    reminder_tools::validate_future_rfc3339(raw, "snoozedUntil")
+                        .map_err(|_| AppError::validation("snoozedUntil"))?,
+                ),
+                Some(_) => return Err(AppError::validation("snoozedUntil")),
+            };
+            OrganizeChange::Snooze { until }
+        }
+        "mail_watch_reply" => {
+            let due_at = match arguments.get("dueAt") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(
+                    reminder_tools::validate_future_rfc3339(raw, "dueAt")
+                        .map_err(|_| AppError::validation("dueAt"))?,
+                ),
+                Some(_) => return Err(AppError::validation("dueAt")),
+            };
+            OrganizeChange::WatchReply { due_at }
+        }
+        "reminders_dismiss" => OrganizeChange::DismissReminders,
+        "action_item_set_status" => {
+            let status = str_arg(arguments, "status")
+                .and_then(ActionItemStatus::from_db)
+                .ok_or_else(|| AppError::validation("status"))?;
+            let items = arguments
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::validation("items"))?;
+            if items.is_empty() || items.len() > reminder_tools::MAX_ACTION_ITEM_BATCH {
+                return Err(AppError::validation("items"));
+            }
+            let mut count = 0u32;
+            let mut item_count = 0u32;
+            let mut subjects = Vec::new();
+            let mut seen_emails = HashSet::new();
+            let mut seen_pairs = HashSet::new();
+            for entry in items {
+                let Some(email_id) = entry.get("emailId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(item_id) = entry.get("itemId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen_pairs.insert((email_id, item_id)) {
+                    continue;
+                }
+                let Ok(mail) = core.email_summary(email_id) else {
+                    continue;
+                };
+                if !grant.accounts.permits(&mail.account_id) {
+                    continue;
+                }
+                item_count = item_count.saturating_add(1);
+                if seen_emails.insert(email_id) {
+                    count = count.saturating_add(1);
+                    if subjects.len() < MAX_SUBJECTS {
+                        subjects.push(clip(&mail.subject, MAX_SUBJECT_CHARS));
+                    }
+                }
+            }
+            return Ok(ConfirmationDetails::Organize {
+                change: OrganizeChange::ActionItemStatus { status, item_count },
+                count,
+                subjects,
+            });
+        }
+        "mail_move" => {
+            let account_id =
+                str_arg(arguments, "accountId").ok_or_else(|| AppError::validation("accountId"))?;
+            let source_folder_id = str_arg(arguments, "sourceFolderId")
+                .ok_or_else(|| AppError::validation("sourceFolderId"))?;
+            let target_folder_id = str_arg(arguments, "targetFolderId")
+                .ok_or_else(|| AppError::validation("targetFolderId"))?;
+            if account_id.is_empty()
+                || account_id.chars().count() > 128
+                || account_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation("accountId"));
+            }
+            if source_folder_id.is_empty()
+                || source_folder_id.chars().count() > 128
+                || source_folder_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation("sourceFolderId"));
+            }
+            if target_folder_id.is_empty()
+                || target_folder_id.chars().count() > 128
+                || target_folder_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation("targetFolderId"));
+            }
+            if !grant.accounts.permits(account_id) {
+                return Err(not_found());
+            }
+            if source_folder_id == target_folder_id {
+                return Err(AppError::validation("targetFolderId"));
+            }
+            let ids = arguments
+                .get("emailIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::validation("emailIds"))?;
+            if ids.is_empty() || ids.len() > organize_tools::MAX_ORGANIZE_BATCH {
+                return Err(AppError::validation("emailIds"));
+            }
+            let backend = core.account_backend(account_id)?;
+            let folders = core.mail_folders_light(account_id)?;
+            let source_meta = folders
+                .iter()
+                .find(|f| f.id == source_folder_id)
+                .ok_or_else(not_found)?;
+            let target_meta = folders
+                .iter()
+                .find(|f| f.id == target_folder_id)
+                .ok_or_else(not_found)?;
+            let is_filing = |f: &crate::Folder| {
+                f.selectable
+                    && !f.virtual_summary
+                    && matches!(
+                        f.role,
+                        FolderRole::Inbox | FolderRole::Archive | FolderRole::Other
+                    )
+            };
+            if !is_filing(source_meta) || !is_filing(target_meta) {
+                return Err(AppError::validation("input"));
+            }
+            if target_meta.origin == FolderOrigin::Local {
+                if !matches!(backend, MailBackend::Local | MailBackend::Pop3) {
+                    return Err(AppError::validation("targetFolderId"));
+                }
+            } else if matches!(backend, MailBackend::Local | MailBackend::Pop3) {
+                return Err(AppError::validation("targetFolderId"));
+            }
+            let source_folder =
+                folder_display_path(&folders, source_folder_id).ok_or_else(not_found)?;
+            let target_folder =
+                folder_display_path(&folders, target_folder_id).ok_or_else(not_found)?;
+            let (account_name, account_address) = scope_account_info(core, Some(account_id));
+            let mut count = 0u32;
+            let mut subjects = Vec::new();
+            let mut seen_ids = HashSet::with_capacity(ids.len());
+            for value in ids {
+                let Some(id) = value.as_str() else {
+                    return Err(AppError::validation("emailIds"));
+                };
+                if id.is_empty()
+                    || id.chars().count() > 128
+                    || id.chars().any(char::is_control)
+                    || id.starts_with("local-sent:")
+                    || !seen_ids.insert(id)
+                {
+                    return Err(AppError::validation("emailIds"));
+                }
+                let mail = core.email_summary(id)?;
+                if mail.account_id != account_id || !grant.accounts.permits(&mail.account_id) {
+                    return Err(not_found());
+                }
+                if mail.folder_id != source_folder_id {
+                    return Err(AppError::validation("emailIds"));
+                }
+                count = count.saturating_add(1);
+                if subjects.len() < MAX_SUBJECTS {
+                    subjects.push(clip(&mail.subject, MAX_SUBJECT_CHARS));
+                }
+            }
+            return Ok(ConfirmationDetails::Organize {
+                change: OrganizeChange::Move {
+                    account_name,
+                    account_address: account_address.unwrap_or_default(),
+                    source_folder: clip(&source_folder, MAX_SUBJECT_CHARS),
+                    target_folder: clip(&target_folder, MAX_SUBJECT_CHARS),
+                },
+                count,
+                subjects,
+            });
+        }
+        "mail_folder_create" => {
+            let account_id =
+                str_arg(arguments, "accountId").ok_or_else(|| AppError::validation("accountId"))?;
+            if account_id.is_empty()
+                || account_id.chars().count() > 128
+                || account_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation("accountId"));
+            }
+            if !grant.accounts.permits(account_id) {
+                return Err(not_found());
+            }
+            let raw_name = str_arg(arguments, "name")
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && s.chars().count() <= 255 && !s.chars().any(char::is_control)
+                })
+                .ok_or_else(|| AppError::validation("name"))?;
+            let backend = core.account_backend(account_id)?;
+            if backend == MailBackend::Pop3 {
+                return Err(AppError::validation("accountId"));
+            }
+            let parent_id = match arguments.get("parentId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(pid)) => {
+                    if pid.is_empty()
+                        || pid.chars().count() > 128
+                        || pid.chars().any(char::is_control)
+                    {
+                        return Err(AppError::validation("parentId"));
+                    }
+                    Some(pid.as_str())
+                }
+                Some(_) => return Err(AppError::validation("parentId")),
+            };
+            let (account_name, account_address_opt) = scope_account_info(core, Some(account_id));
+            if account_name.is_none() && account_address_opt.is_none() {
+                return Err(not_found());
+            }
+            let folders = core.mail_folders_light(account_id)?;
+            let is_local = backend == MailBackend::Local;
+            let clean_name = if is_local {
+                let cleaned = validate_folder_segment_name(raw_name, None)
+                    .map_err(|_| AppError::validation("name"))?;
+                if let Some(pid) = parent_id {
+                    let parent = folders.iter().find(|f| f.id == pid).ok_or_else(not_found)?;
+                    if parent.origin != FolderOrigin::Local
+                        || !parent.selectable
+                        || parent.no_inferiors
+                        || parent.role == FolderRole::Trash
+                    {
+                        return Err(AppError::validation("parentId"));
+                    }
+                }
+                if folders.iter().any(|f| {
+                    f.origin == FolderOrigin::Local
+                        && f.parent_id.as_deref() == parent_id
+                        && f.name.eq_ignore_ascii_case(&cleaned)
+                }) {
+                    return Err(AppError::validation("name"));
+                }
+                cleaned
+            } else {
+                let plan = core
+                    .prepare_remote_folder_create_check(account_id, raw_name, parent_id)
+                    .map_err(|error| match error.code {
+                        ErrorCode::NotFound => not_found(),
+                        ErrorCode::Unsupported
+                        | ErrorCode::FolderAlreadyExists
+                        | ErrorCode::Validation => AppError::validation("input"),
+                        _ => error,
+                    })?;
+                plan.display_name
+            };
+            let parent_folder = match parent_id {
+                None => None,
+                Some(pid) => {
+                    let path = folder_display_path(&folders, pid).ok_or_else(not_found)?;
+                    Some(clip(&path, MAX_SUBJECT_CHARS))
+                }
+            };
+            let account_address = account_address_opt.unwrap_or_default();
+            return Ok(ConfirmationDetails::Organize {
+                change: OrganizeChange::CreateFolder {
+                    account_name,
+                    account_address,
+                    parent_folder,
+                    folder_name: clip(&clean_name, MAX_SUBJECT_CHARS),
+                    is_local,
+                },
+                count: 0,
+                subjects: Vec::new(),
+            });
+        }
+        "mail_save_to_local" => {
+            let target_folder_id = str_arg(arguments, "targetFolderId")
+                .ok_or_else(|| AppError::validation("targetFolderId"))?;
+            if target_folder_id.is_empty()
+                || target_folder_id.chars().count() > 128
+                || target_folder_id.chars().any(char::is_control)
+            {
+                return Err(AppError::validation("targetFolderId"));
+            }
+            let ids = arguments
+                .get("emailIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::validation("emailIds"))?;
+            if ids.is_empty() || ids.len() > organize_tools::MAX_SAVE_TO_LOCAL_BATCH {
+                return Err(AppError::validation("emailIds"));
+            }
+            let mut validated_ids = Vec::with_capacity(ids.len());
+            let mut seen_ids = HashSet::with_capacity(ids.len());
+            for value in ids {
+                let Some(id) = value.as_str() else {
+                    return Err(AppError::validation("emailIds"));
+                };
+                if id.is_empty()
+                    || id.chars().count() > 128
+                    || id.chars().any(char::is_control)
+                    || id.starts_with("local-sent:")
+                    || !seen_ids.insert(id)
+                {
+                    return Err(AppError::validation("emailIds"));
+                }
+                validated_ids.push(id);
+            }
+            // Scope-check target folder's owning account BEFORE checking
+            // origin/role so an out-of-scope folder id never acts as an
+            // existence or role oracle.
+            let target = core.folder_location(target_folder_id)?;
+            if !grant.accounts.permits(&target.account_id) {
+                return Err(not_found());
+            }
+            if target.origin != FolderOrigin::Local
+                || !target.selectable
+                || target.role != FolderRole::Other
+            {
+                return Err(AppError::validation("targetFolderId"));
+            }
+            let folders = core.mail_folders_light(&target.account_id)?;
+            let target_folder =
+                folder_display_path(&folders, target_folder_id).ok_or_else(not_found)?;
+            let mut count = 0u32;
+            let mut subjects = Vec::new();
+            for id in validated_ids {
+                let mail = core.email_summary(id)?;
+                if !grant.accounts.permits(&mail.account_id) {
+                    return Err(not_found());
+                }
+                if mail.account_id == target.account_id {
+                    return Err(AppError::validation("emailIds"));
+                }
+                count = count.saturating_add(1);
+                if subjects.len() < MAX_SUBJECTS {
+                    subjects.push(clip(&mail.subject, MAX_SUBJECT_CHARS));
+                }
+            }
+            return Ok(ConfirmationDetails::Organize {
+                change: OrganizeChange::SaveToLocal {
+                    target_folder: clip(&target_folder, MAX_SUBJECT_CHARS),
+                },
+                count,
+                subjects,
+            });
+        }
         "accounts_refresh_sync" => OrganizeChange::Refresh,
         _ => OrganizeChange::Flags {
             is_read: arguments.get("isRead").and_then(Value::as_bool),
@@ -335,7 +688,75 @@ fn organize_details(
     };
     let mut count = 0u32;
     let mut subjects = Vec::new();
-    if tool != "accounts_refresh_sync" {
+    if tool == "reminders_dismiss" {
+        let rids = arguments.get("reminderIds").and_then(Value::as_array);
+        let eids = arguments.get("emailIds").and_then(Value::as_array);
+        let total = rids
+            .map_or(0, Vec::len)
+            .saturating_add(eids.map_or(0, Vec::len));
+        if total == 0 || total > reminder_tools::MAX_REMINDER_BATCH {
+            return Err(AppError::validation("input"));
+        }
+        let mut seen_reminders = HashSet::new();
+        if let Some(rids) = rids {
+            for id in rids.iter().filter_map(Value::as_str) {
+                if !seen_reminders.insert(id.to_owned()) {
+                    continue;
+                }
+                let Ok(Some((acct, subject))) = core.resolve_tool_reminder_subject(id) else {
+                    continue;
+                };
+                if !grant.accounts.permits(&acct) {
+                    continue;
+                }
+                count = count.saturating_add(1);
+                if subjects.len() < MAX_SUBJECTS {
+                    subjects.push(clip(&subject, MAX_SUBJECT_CHARS));
+                }
+            }
+        }
+        let mut seen_emails = HashSet::new();
+        if let Some(eids) = eids {
+            for id in eids.iter().filter_map(Value::as_str) {
+                if !seen_emails.insert(id.to_owned()) {
+                    continue;
+                }
+                let Ok((acct, subject)) = core.watchable_email_account_id(id) else {
+                    continue;
+                };
+                if !grant.accounts.permits(&acct) {
+                    continue;
+                }
+                count = count.saturating_add(1);
+                if subjects.len() < MAX_SUBJECTS {
+                    subjects.push(clip(
+                        subject.as_deref().unwrap_or_default(),
+                        MAX_SUBJECT_CHARS,
+                    ));
+                }
+            }
+        }
+    } else if tool == "mail_watch_reply" {
+        let ids = arguments
+            .get("emailIds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AppError::validation("emailIds"))?;
+        for id in ids.iter().filter_map(Value::as_str).take(50) {
+            let Ok((acct, subject)) = core.watchable_email_account_id(id) else {
+                continue;
+            };
+            if !grant.accounts.permits(&acct) {
+                continue;
+            }
+            count = count.saturating_add(1);
+            if subjects.len() < MAX_SUBJECTS {
+                subjects.push(clip(
+                    subject.as_deref().unwrap_or_default(),
+                    MAX_SUBJECT_CHARS,
+                ));
+            }
+        }
+    } else if tool != "accounts_refresh_sync" {
         let ids = arguments
             .get("emailIds")
             .and_then(Value::as_array)
@@ -359,6 +780,30 @@ fn organize_details(
         count,
         subjects,
     })
+}
+
+fn folder_display_path(folders: &[crate::Folder], folder_id: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current = folder_id;
+    let mut depth = 0usize;
+    while depth < 16 {
+        let Some(folder) = folders.iter().find(|f| f.id == current) else {
+            if depth == 0 {
+                return None;
+            }
+            break;
+        };
+        parts.push(folder.name.as_str());
+        match folder.parent_id.as_deref() {
+            Some(parent_id) => {
+                current = parent_id;
+                depth += 1;
+            }
+            None => break,
+        }
+    }
+    parts.reverse();
+    Some(parts.join(" / "))
 }
 
 fn scope_account_info(

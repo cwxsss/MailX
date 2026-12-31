@@ -1,7 +1,7 @@
 import { syncWindowTheme } from '@/features/window-chrome/window-host'
 import { os, type HostOs } from '@/lib/host'
 import { instanceStorageKey } from '@/lib/instance-storage'
-import type { AppIcon, AppearanceSettings, AttachmentPosition, ConversationMode, ListDensity, MailboxLabel, MailTheme, PreviewLines, SidebarFolderStyle, SidebarMotion, TagIndicatorStyle, ThemeMode, ThreadExpand, ThreadOrder, WeekStartsOn } from '@/generated/accounts'
+import type { AppIcon, AppearanceSettings, AttachmentPosition, ConversationMode, ListDensity, MailboxLabel, MailTheme, PreviewLines, QuoteFoldMode, SidebarFolderStyle, SidebarMotion, TagIndicatorStyle, ThemeMode, ThreadExpand, ThreadOrder, WeekStartsOn } from '@/generated/accounts'
 
 export const INTERFACE_FONT_SIZE_MIN = 14
 export const INTERFACE_FONT_SIZE_MAX = 20
@@ -14,6 +14,7 @@ export const MAIL_FONT_SIZE_DEFAULT = 14
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   theme: 'system',
   appIcon: 'dark',
+  windowTranslucency: true,
   accentColor: '',
   interfaceFont: '',
   mailFont: '',
@@ -32,7 +33,7 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   threadOrder: 'oldestFirst',
   threadExpand: 'all',
   collapseLongThreads: true,
-  foldQuotedReplies: true,
+  foldQuotedReplies: 'always',
   groupByDate: true,
   weekStartsOn: 'monday',
   sidebarMotion: 'full',
@@ -183,8 +184,6 @@ function applyTheme(theme: ThemeMode) {
   const query = window.matchMedia('(prefers-color-scheme: dark)')
   const update = () =>
     document.documentElement.classList.toggle('dark', theme === 'dark' || (theme === 'system' && query.matches))
-  // The window material follows the window's own appearance, which has to match the page.
-  syncWindowTheme(theme)
   update()
   if (theme !== 'system') return
   query.addEventListener('change', update)
@@ -202,6 +201,9 @@ export function appLogoUrl(appIcon: AppIcon = 'dark'): string {
 export function applyAppearance(appearance: AppearanceSettings) {
   const style = document.documentElement.style
   document.documentElement.dataset.appIcon = appearance.appIcon
+  // Keep the user's preference separate from the material reported by window_get_chrome.
+  document.documentElement.toggleAttribute('data-opaque-canvas', appearance.windowTranslucency === false)
+  syncWindowTheme(appearance.theme, appearance.windowTranslucency)
   applyTheme(appearance.theme)
   const hasAccent = /^#[0-9a-f]{6}$/i.test(appearance.accentColor)
   if (hasAccent) {
@@ -236,6 +238,13 @@ const ATTACHMENT_POSITIONS: readonly string[] = ['bottom', 'top'] satisfies Atta
 const CONVERSATION_MODES: readonly string[] = ['readerOnly', 'listAndReader', 'off'] satisfies ConversationMode[]
 const THREAD_ORDERS: readonly string[] = ['oldestFirst', 'newestFirst'] satisfies ThreadOrder[]
 const THREAD_EXPANDS: readonly string[] = ['all', 'unreadAndLatest'] satisfies ThreadExpand[]
+const QUOTE_FOLD_MODES: readonly string[] = ['always', 'conversationOnly', 'never'] satisfies QuoteFoldMode[]
+
+function normalizeQuoteFoldMode(raw: unknown): QuoteFoldMode {
+  if (raw === true) return 'always'
+  if (raw === false) return 'never'
+  return QUOTE_FOLD_MODES.includes(raw as string) ? (raw as QuoteFoldMode) : DEFAULT_APPEARANCE.foldQuotedReplies
+}
 const PREVIEW_LINES: readonly string[] = ['none', 'one', 'two', 'three'] satisfies PreviewLines[]
 const TAG_INDICATORS: readonly string[] = ['dotAndName', 'dotOnly', 'hidden'] satisfies TagIndicatorStyle[]
 const WEEK_STARTS: readonly string[] = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] satisfies WeekStartsOn[]
@@ -267,6 +276,7 @@ export function cachedAppearance(bootInstance?: string): AppearanceSettings {
       return {
         theme: THEMES.includes(cached.theme as string) ? (cached.theme as ThemeMode) : 'system',
         appIcon: cached.appIcon === 'light' ? 'light' : 'dark',
+        windowTranslucency: cached.windowTranslucency !== false,
         accentColor: typeof cached.accentColor === 'string' ? cached.accentColor : '',
         interfaceFont: typeof cached.interfaceFont === 'string' ? cached.interfaceFont : '',
         mailFont: typeof cached.mailFont === 'string' ? cached.mailFont : '',
@@ -285,7 +295,7 @@ export function cachedAppearance(bootInstance?: string): AppearanceSettings {
         threadOrder: THREAD_ORDERS.includes(cached.threadOrder as string) ? (cached.threadOrder as ThreadOrder) : DEFAULT_APPEARANCE.threadOrder,
         threadExpand: THREAD_EXPANDS.includes(cached.threadExpand as string) ? (cached.threadExpand as ThreadExpand) : DEFAULT_APPEARANCE.threadExpand,
         collapseLongThreads: typeof cached.collapseLongThreads === 'boolean' ? cached.collapseLongThreads : DEFAULT_APPEARANCE.collapseLongThreads,
-        foldQuotedReplies: typeof cached.foldQuotedReplies === 'boolean' ? cached.foldQuotedReplies : DEFAULT_APPEARANCE.foldQuotedReplies,
+        foldQuotedReplies: normalizeQuoteFoldMode(cached.foldQuotedReplies),
         groupByDate: typeof cached.groupByDate === 'boolean' ? cached.groupByDate : DEFAULT_APPEARANCE.groupByDate,
         weekStartsOn: WEEK_STARTS.includes(cached.weekStartsOn as string) ? (cached.weekStartsOn as WeekStartsOn) : DEFAULT_APPEARANCE.weekStartsOn,
         sidebarMotion: SIDEBAR_MOTIONS.includes(cached.sidebarMotion as string) ? (cached.sidebarMotion as SidebarMotion) : DEFAULT_APPEARANCE.sidebarMotion,

@@ -413,11 +413,42 @@ pub enum ToolUndo {
     Archive { token: String },
     /// The one-use token for `undo_email_set_aside`.
     SetAside { token: String },
+    /// The one-use token for `undo_email_snooze`.
+    Snooze { token: String },
+    /// The one-use token for `undo_email_watch_reply`.
+    WatchReply { token: String },
+    /// Combined undo handles for `reminders_dismiss`.
+    RemindersDismiss {
+        snooze_token: Option<String>,
+        watch_reply_token: Option<String>,
+        awaiting_reply_email_ids: Vec<String>,
+    },
     /// Flags before the call, for the existing flag command. A field is
     /// `None` when the call did not change it.
     Flags { restore: Vec<FlagRestore> },
     /// Inverse local tag operations for each email changed by `mail_tags`.
     Tags { restore: Vec<TagRestore> },
+    /// Prior local tracking statuses for each item changed by `action_item_set_status`.
+    ActionItems {
+        restore: Vec<ActionItemStatusRestore>,
+    },
+    /// Undo handle for `mail_move`: cancels a queued remote move (`batch_id`)
+    /// before `undo_until`, or moves immediate local-folder messages back to
+    /// `source_folder_id`.
+    Move {
+        batch_id: Option<String>,
+        undo_until: Option<String>,
+        email_ids: Vec<String>,
+        source_folder_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionItemStatusRestore {
+    pub email_id: String,
+    pub item_id: String,
+    pub status: crate::mail::action_items::ActionItemStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -565,6 +596,41 @@ pub enum OrganizeChange {
     Tags {
         add: Vec<String>,
         remove: Vec<String>,
+    },
+    Snooze {
+        /// Normalized UTC RFC 3339 wake time, or `None` when unsnoozing.
+        until: Option<String>,
+    },
+    WatchReply {
+        /// Normalized UTC RFC 3339 follow-up deadline, or `None` when canceling watch.
+        due_at: Option<String>,
+    },
+    DismissReminders,
+    ActionItemStatus {
+        status: crate::mail::action_items::ActionItemStatus,
+        item_count: u32,
+    },
+    Move {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        account_name: Option<String>,
+        account_address: String,
+        source_folder: String,
+        target_folder: String,
+    },
+    SaveToLocal {
+        target_folder: String,
+    },
+    CreateFolder {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        account_name: Option<String>,
+        account_address: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        parent_folder: Option<String>,
+        folder_name: String,
+        is_local: bool,
     },
     Refresh,
 }

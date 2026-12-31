@@ -280,7 +280,7 @@ The Sent folder shows a local copy until MailX matches it to the provider's save
 MailX includes a local MCP server, separate from its built-in AI assistant. MCP is off by default.
 
 1. Open Settings → MCP, turn it on and read the authorization confirmation. The master switch gives connected local clients reading, mail organizing, draft and local file attachment management, attachment export, and direct sending for all accounts, **with no per-message send confirmation**.
-2. Under Connect an agent, choose your client. Claude Code, Codex, OpenCode, Hermes, Kimi Code and ZCode use personal configurations; Cursor and Trae open their official import flow, which you finish in the client. Existing unrelated settings are preserved. A conflicting MailX entry requires an explicit replacement.
+2. Under Connect an agent, choose your client. Claude Code, Codex, OpenCode, Hermes, Kimi Code, ZCode and Antigravity use personal configurations; Cursor and Trae open their official import flow, which you finish in the client. Existing unrelated settings are preserved. A conflicting MailX entry requires an explicit replacement.
 3. Reload the client if needed, then use Check MailX connection to check the bridge and tool list. Configuration added and a successful check do not mean the client is connected: actual sessions appear in the server's connected-client list, using names reported by the clients.
 4. Keep MailX running. MCP keeps working when the main window is closed and the app stays in the background. Fully quitting the app or turning MCP off makes the client connection unavailable. Turning MCP off does not cancel queued sends; handle those in the outbox.
 
@@ -352,7 +352,7 @@ To report a problem or suggest a feature, sign in to GitHub if needed, fill in t
 
 MailX writes diagnostic logs in the `logs/` subfolder of its data directory. On macOS the default is `~/Library/Application Support/MailX/logs/`. If you set `MAILX_DATA_DIR`, look in the `logs/` subfolder of that directory. MailX keeps the current `diagnostics.jsonl` and up to four previous files, `diagnostics.1.jsonl` through `diagnostics.4.jsonl`, at up to 1 MiB each.
 
-MailX records app and mail core startup, sync failures, retries and recovery, selected IMAP response counts, and where in the program an error happened as it runs. These logs remain available after a restart and stay on this device unless you share them. They contain no credentials, email addresses, folder names, message contents or raw server replies.
+MailX records app and mail core startup, sync failures, retries and recovery, the step and fixed reason of failed sign-ins, how much new mail arrived and whether it was announced, selected IMAP response counts, and where in the program an error happened as it runs. These logs remain available after a restart and stay on this device unless you share them. They contain no credentials, email addresses, folder names, message contents or raw server replies.
 
 Under **Settings → Diagnostic logs** you can see how much has been recorded and the latest errors, then click **Export diagnostic logs**, choose a location and attach the resulting `mailx-diagnostics-*.jsonl` file to a report. The page lists the fields included in the export (time, version, random session ID, event and fixed error codes, anonymous account ID and backend type, timings and counts, error location or interface area) and what is not included (email addresses, passwords and authorization codes, message contents, folder names, raw server replies, and so on).
 

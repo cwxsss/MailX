@@ -827,6 +827,7 @@ fn snapshot_serializes_as_camel_case_for_the_frontend() {
                 "appearance": {
                     "theme": "system",
                     "appIcon": "dark",
+                    "windowTranslucency": true,
                     "accentColor": "",
                     "interfaceFont": "",
                     "mailFont": "",
@@ -845,7 +846,7 @@ fn snapshot_serializes_as_camel_case_for_the_frontend() {
                     "threadOrder": "oldestFirst",
                     "threadExpand": "all",
                     "collapseLongThreads": true,
-                    "foldQuotedReplies": true,
+                    "foldQuotedReplies": "always",
                     "groupByDate": true,
                     "weekStartsOn": "monday",
                     "sidebarMotion": "full",
@@ -869,7 +870,7 @@ fn snapshot_serializes_as_camel_case_for_the_frontend() {
                     "remindersTrayFlash": true
                 },
                 "badge": { "enabled": true, "excludedAccounts": [], "includeReminders": true },
-                "now": { "arrangement": "auto", "order": [], "hidden": [] },
+                "now": { "arrangement": "auto", "order": [], "hidden": [], "ambientMode": "full" },
                 "profiles": { "profiles": [], "activeProfileId": null, "shortcutSlots": [] },
                 "compose": { "defaultAccountId": "", "undoSendSeconds": 0, "openMode": "window", "autoSaveContacts": false, "autoSaveContactsPromptDismissed": false, "collapseHeader": true, "signatureDivider": true, "showCcByDefault": false },
                 "mcp": { "enabled": false, "allowTrash": false },
@@ -4420,6 +4421,7 @@ fn now_settings_default_for_old_files_patch_normalized_and_repair_per_field() {
                 arrangement: NowArrangement::Fixed,
                 order: vec!["inbox".into(), "Bad".into(), "later".into(), "inbox".into()],
                 hidden: vec!["codes".into(), "x-y".into()],
+                ..NowSettings::default()
             }),
             ..SettingsPatch::default()
         })
@@ -5057,6 +5059,42 @@ fn network_settings_validate_repair_and_migrate_legacy_service_routes() {
 }
 
 #[test]
+fn window_translucency_defaults_on_and_persists_when_disabled() {
+    let directory = TempDir::new().unwrap();
+    fs::write(
+        directory.path().join(SETTINGS_FILE_NAME),
+        r#"{"version":1,"settings":{"appearance":{"theme":"dark"}}}"#,
+    )
+    .unwrap();
+    let store = SettingsStore::open(directory.path()).unwrap();
+    let mut appearance = store.get().unwrap().settings.appearance;
+    assert!(appearance.window_translucency);
+    appearance.window_translucency = false;
+    store
+        .patch(SettingsPatch {
+            appearance: Some(appearance.clone()),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    let reopened = SettingsStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.get().unwrap().settings.appearance, appearance);
+
+    // Hand-edited invalid windowTranslucency falls back to true without discarding sibling fields.
+    fs::write(
+        directory.path().join(SETTINGS_FILE_NAME),
+        r#"{"version":1,"settings":{"appearance":{"theme":"dark","windowTranslucency":"off"}}}"#,
+    )
+    .unwrap();
+    let sanitized = SettingsStore::open(directory.path())
+        .unwrap()
+        .get()
+        .unwrap();
+    assert!(!sanitized.recovered);
+    assert_eq!(sanitized.settings.appearance.theme, ThemeMode::Dark);
+    assert!(sanitized.settings.appearance.window_translucency);
+}
+
+#[test]
 fn app_icon_defaults_persists_validates_and_sanitizes() {
     let directory = TempDir::new().unwrap();
     let store = SettingsStore::open(directory.path()).unwrap();
@@ -5438,31 +5476,66 @@ fn appearance_collapse_long_threads_persists_and_repairs_invalid_types() {
 }
 
 #[test]
-fn appearance_fold_quoted_replies_persists_and_repairs_invalid_types() {
+fn appearance_fold_quoted_replies_persists_migrates_legacy_booleans_and_repairs_invalid_values() {
     let directory = TempDir::new().unwrap();
     let store = SettingsStore::open(directory.path()).unwrap();
-    assert!(store.get().unwrap().settings.appearance.fold_quoted_replies);
+    assert_eq!(
+        store.get().unwrap().settings.appearance.fold_quoted_replies,
+        QuoteFoldMode::Always
+    );
+    assert!(QuoteFoldMode::Always.should_fold(false));
+    assert!(QuoteFoldMode::Always.should_fold(true));
+    assert!(!QuoteFoldMode::ConversationOnly.should_fold(false));
+    assert!(QuoteFoldMode::ConversationOnly.should_fold(true));
+    assert!(!QuoteFoldMode::Never.should_fold(false));
+    assert!(!QuoteFoldMode::Never.should_fold(true));
 
-    let updated = store
-        .patch(SettingsPatch {
-            appearance: Some(AppearanceSettings {
-                fold_quoted_replies: false,
-                ..AppearanceSettings::default()
-            }),
-            ..SettingsPatch::default()
-        })
+    for mode in [QuoteFoldMode::ConversationOnly, QuoteFoldMode::Never] {
+        let updated = store
+            .patch(SettingsPatch {
+                appearance: Some(AppearanceSettings {
+                    fold_quoted_replies: mode,
+                    ..AppearanceSettings::default()
+                }),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(updated.settings.appearance.fold_quoted_replies, mode);
+        assert_eq!(
+            SettingsStore::open(directory.path())
+                .unwrap()
+                .get()
+                .unwrap()
+                .settings
+                .appearance
+                .fold_quoted_replies,
+            mode
+        );
+    }
+
+    // Legacy v0.9.15 boolean values migrate cleanly on disk and in E2EE JSON payloads.
+    for (raw, expected) in [
+        ("false", QuoteFoldMode::Never),
+        ("true", QuoteFoldMode::Always),
+    ] {
+        fs::write(
+            directory.path().join(SETTINGS_FILE_NAME),
+            format!(r#"{{"version":1,"settings":{{"appearance":{{"foldQuotedReplies":{raw}}}}}}}"#),
+        )
         .unwrap();
-    assert!(!updated.settings.appearance.fold_quoted_replies);
-    assert!(
-        !SettingsStore::open(directory.path())
+        let migrated = SettingsStore::open(directory.path())
             .unwrap()
             .get()
-            .unwrap()
-            .settings
-            .appearance
-            .fold_quoted_replies
-    );
+            .unwrap();
+        assert!(!migrated.recovered);
+        assert_eq!(migrated.settings.appearance.fold_quoted_replies, expected);
 
+        let e2ee_deserialized: AppearanceSettings =
+            serde_json::from_str(&format!(r#"{{"foldQuotedReplies":{raw}}}"#)).unwrap();
+        assert_eq!(e2ee_deserialized.fold_quoted_replies, expected);
+    }
+
+    // Invalid value on disk is repaired back to default without marking the file recovered.
     fs::write(
         directory.path().join(SETTINGS_FILE_NAME),
         r#"{"version":1,"settings":{"appearance":{"threadExpand":"unreadAndLatest","foldQuotedReplies":"no"}}}"#,
@@ -5477,7 +5550,17 @@ fn appearance_fold_quoted_replies_persists_and_repairs_invalid_types() {
         sanitized.settings.appearance.thread_expand,
         ThreadExpand::UnreadAndLatest
     );
-    assert!(sanitized.settings.appearance.fold_quoted_replies);
+    assert_eq!(
+        sanitized.settings.appearance.fold_quoted_replies,
+        QuoteFoldMode::Always
+    );
+
+    // Invalid IPC patch is rejected with a validation error on appearance.foldQuotedReplies.
+    let invalid_patch: SettingsPatch =
+        serde_json::from_str(r#"{"appearance":{"foldQuotedReplies":"bogus"}}"#).unwrap();
+    let err = store.patch(invalid_patch).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Validation);
+    assert_eq!(err.field.as_deref(), Some("appearance.foldQuotedReplies"));
 }
 
 #[test]

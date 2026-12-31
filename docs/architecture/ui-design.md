@@ -247,7 +247,7 @@
 
   宽窗口的导航在左侧纵向滚动；窄窗口改为顶部横排，隐藏分组标题。仅在溢出时提供可拖动的滚动条：打开时短暂显示，悬停、滚动或键盘聚焦导航时保持可见，闲置后淡出（减少动态效果时直接隐藏）。导航与设置内容各自滚动，滚动条显隐不改变布局。
 
-  “MCP”页沿用设置组与行：服务器组保留总开关、运行状态、自报会话与“允许 MCP 移入废纸篓”子开关（默认关闭，开启前弹窗确认；开启后也仅允许移入废纸篓，始终不能清空废纸篓或永久删除；关闭总开关时自动重置并在开关关闭期允许拨回关闭）。总开关开启确认集中说明全部账号的邮件与草稿读取、整理、直接发送、本机文件附件和附件导出。接入智能体组提供 Claude Code、Codex、Cursor、OpenCode、Hermes、Trae、Kimi Code、ZCode 与 DeepSeek Harness 各自的接入入口或专属手动配置，名称左侧显示本地打包的 20px Logo，保持原比例；Codex / Cursor / Hermes / Kimi Code 使用浅深主题资源，OpenCode 与 ZCode 官方单色标识随前景色，DeepSeek Harness 使用 DeepSeek 标识；配置状态与实际连接分开，官方导入只提示已打开、等待客户端确认。配置冲突时明确选择替换，移除只影响所选条目；按钮有客户端专属无障碍名称。操作反馈用无边框的小字号行内提示，沿用全局 toast 的图标与状态色，正文保持弱化文字；接入错误位于对应客户端行，替代重复状态和说明，连接检查错误位于检查按钮附近，不在整个分组顶部添加错误卡。重试清除该操作的旧结果，重新检查配置清除过期的本地反馈；关闭服务器的检查提示为中性状态。连接检查组说明仅检查桥接和工具列表，不读邮件，成功不表示目标客户端已连接。手动配置组保留通用配置复制和默认折叠的路径显示，复制完整绝对路径，主目录内显示为 `~/…`；不增加卡片边框。权限、接入方式与诊断规则见 [MCP 契约](../contracts/mcp.md#客户端接入与诊断)。
+  “MCP”页沿用设置组与行：服务器组保留总开关、运行状态、自报会话与“允许 MCP 移入废纸篓”子开关（默认关闭，开启前弹窗确认；开启后也仅允许移入废纸篓，始终不能清空废纸篓或永久删除；关闭总开关时自动重置并在开关关闭期允许拨回关闭）。总开关开启确认集中说明全部账号的邮件与草稿读取、整理、直接发送、本机文件附件和附件导出。接入智能体组提供 Claude Code、Codex、Cursor、OpenCode、Hermes、Trae、Kimi Code、ZCode、Antigravity 与 DeepSeek Harness 各自的接入入口或专属手动配置，名称左侧显示本地打包的 20px Logo，保持原比例；Codex / Cursor / Hermes / Kimi Code 使用浅深主题资源，OpenCode 与 ZCode 官方单色标识随前景色，DeepSeek Harness 使用 DeepSeek 标识；配置状态与实际连接分开，官方导入只提示已打开、等待客户端确认。配置冲突时明确选择替换，移除只影响所选条目；按钮有客户端专属无障碍名称。操作反馈用无边框的小字号行内提示，沿用全局 toast 的图标与状态色，正文保持弱化文字；接入错误位于对应客户端行，替代重复状态和说明，连接检查错误位于检查按钮附近，不在整个分组顶部添加错误卡。重试清除该操作的旧结果，重新检查配置清除过期的本地反馈；关闭服务器的检查提示为中性状态。连接检查组说明仅检查桥接和工具列表，不读邮件，成功不表示目标客户端已连接。手动配置组保留通用配置复制和默认折叠的路径显示，复制完整绝对路径，主目录内显示为 `~/…`；不增加卡片边框。权限、接入方式与诊断规则见 [MCP 契约](../contracts/mcp.md#客户端接入与诊断)。
 
   “关于”页按“品牌信息 → 软件更新 → 项目与反馈”单列排列，各区域是与其他设置页一致的圆角卡片。顶部卡片左侧显示正式 MailX Logo，右侧显示名称与构建时注入的当前版本号；Logo 使用已有品牌资源并保留比例与底板。软件更新区显示更新状态、检查更新及自动更新开关；检查固定开启，自动更新控制后台下载与退出安装，具体规则见[更新器设计](updater.md)。
 
@@ -357,9 +357,9 @@ macOS 使用系统菜单栏，Windows 在标题栏最小化按钮左侧固定一
 
 第一阶段刻意不做毛玻璃，只改结构。现在的做法：
 
-- 窗口级材质只在 macOS 配置：`desktop/src/window_chrome.rs` 的 `style_builder` 让窗口透明并套用系统 `Menu` 材质（NSVisualEffectView，随窗口激活状态变化；换成 `Sidebar` 更淡，`HudWindow` 恒为深色不适用），因此需要 `macos-private-api` 特性与 `tauri.conf.json` 的 `macOSPrivateApi`（该特性不适用于 Mac App Store 分发）。Windows（Mica / Acrylic）与 Linux 没有实现，保持不透明画布。
-- `window_get_chrome` 返回 `translucent`，标题栏据此给 `<html>` 加 `data-translucent`；`index.css` 在该属性下把 `.app-canvas` 的 `--sidebar` 等变量改成半透明，所以画布色仍只在这几个变量里。浏览器预览没有窗口材质，`translucent` 恒为 false。
-- 系统材质跟随窗口自己的明暗，所以应用主题变化时前端调用 `window_set_theme`（`system` / `light` / `dark`），让窗口与页面一致；固定主题下同样半透明。
+- 窗口级材质只在 macOS 配置：`desktop/src/window_chrome.rs` 的 `style_builder` 让窗口透明，并按内存中已加载的 `windowTranslucency` 偏好决定初始是否套用系统 `Menu` 材质（NSVisualEffectView，随窗口激活状态变化；换成 `Sidebar` 更淡，`HudWindow` 恒为深色不适用），因此需要 `macos-private-api` 特性与 `tauri.conf.json` 的 `macOSPrivateApi`（该特性不适用于 Mac App Store 分发）。Windows（Mica / Acrylic）与 Linux 没有实现，保持不透明画布。
+- `window_get_chrome` 返回 `translucent`，标题栏的 `useTranslucentCanvas` 仅在 `chrome.translucent && !chrome.state.fullscreen` 时给 `<html>` 加 `data-translucent`（全屏时自动切回不透明纯色画布而不改动用户偏好，退出全屏自动恢复）；`boot.js` 和 `applyAppearance` 在用户关闭毛玻璃效果时设置 `data-opaque-canvas`。`index.css` 仅在窗口处于半透明态且未设置该不透明标记时把 `.app-canvas` 的 `--sidebar` 等变量改成半透明，所以画布色仍只在这几个变量里。浏览器预览没有窗口材质，`translucent` 恒为 false。
+- 系统材质跟随窗口自己的明暗，所以应用主题变化时前端调用 `window_set_theme`（`system` / `light` / `dark`），让窗口与页面一致。macOS 的“设置 → 外观 → 毛玻璃效果”默认开启，切换时各窗口通过同一命令的 `windowTranslucency` 参数幂等地移除或恢复系统材质。进入或退出全屏不会改变偏好。
 - 没有使用 CSS `backdrop-filter`：它只能模糊页面内部，不能替代窗口级材质。
 - 岛保持不透明，以保证文字可读；描边与阴影沿用现有 token。
 

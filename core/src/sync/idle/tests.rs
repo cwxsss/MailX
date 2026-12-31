@@ -16,7 +16,7 @@ type Script = JoinHandle<()>;
 /// Hands the watcher one prepared session per connection attempt; once they
 /// run out, further attempts hang so the test can see the watcher waiting.
 struct Harness {
-    sessions: Arc<Mutex<VecDeque<Session>>>,
+    sessions: Arc<Mutex<VecDeque<Result<Session, ConnectFailure>>>>,
     health: Arc<watch::Sender<IdleHealth>>,
     control: Arc<IdleControl>,
     wakes: Arc<AtomicUsize>,
@@ -25,6 +25,10 @@ struct Harness {
 
 impl Harness {
     async fn start(sessions: Vec<Session>) -> Self {
+        Self::start_with(sessions.into_iter().map(Ok).collect()).await
+    }
+
+    async fn start_with(sessions: Vec<Result<Session, ConnectFailure>>) -> Self {
         let sessions = Arc::new(Mutex::new(VecDeque::from(sessions)));
         let health = Arc::new(watch::channel(IdleHealth::Starting).0);
         let control = Arc::new(IdleControl::default());
@@ -44,6 +48,7 @@ impl Harness {
             sync_wake,
             control: control.clone(),
             timing: Timing::default(),
+            diagnostics: None,
         };
         let queue = sessions.clone();
         let watcher = tokio::spawn(watch(
@@ -51,7 +56,7 @@ impl Harness {
                 let next = queue.lock().unwrap().pop_front();
                 async move {
                     match next {
-                        Some(session) => Ok(session),
+                        Some(attempt) => attempt,
                         None => std::future::pending().await,
                     }
                 }
@@ -105,6 +110,40 @@ async fn a_server_without_idle_is_unsupported_and_never_sees_idle() {
     server.await.unwrap();
     assert_eq!(harness.health.borrow().clone(), IdleHealth::Unsupported);
     assert_eq!(harness.wakes(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_limiting_sign_ins_is_left_alone_until_the_shared_pause_ends() {
+    let (client, server) = session(IDLE_CAPS, |mut peer| async move {
+        peer.examine().await;
+        let tag = peer.enter_idle().await;
+        peer.leave_idle(&tag).await;
+        peer.logout().await;
+    })
+    .await;
+    let gate = Arc::new(SignInGate::default());
+    gate.refuse();
+    let mut harness =
+        Harness::start_with(vec![Err(ConnectFailure::Paused(gate.clone())), Ok(client)]).await;
+    // Longer than the watcher's own first retry delay.
+    pass(Duration::from_secs(19)).await;
+    assert_eq!(harness.health(), IdleHealth::Reconnecting);
+    assert_eq!(harness.unused_sessions(), 1);
+    pass(Duration::from_secs(7)).await;
+    assert_eq!(harness.health(), IdleHealth::Live);
+
+    harness.control.stop.notify_one();
+    (&mut harness.watcher).await.unwrap();
+    server.await.unwrap();
+
+    // The pause does not hold up the end of the watcher.
+    gate.refuse();
+    let mut harness = Harness::start_with(vec![Err(ConnectFailure::Paused(gate))]).await;
+    pass(Duration::from_secs(1)).await;
+    let started = Instant::now();
+    harness.control.stop.notify_one();
+    (&mut harness.watcher).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 #[tokio::test(start_paused = true)]
@@ -299,6 +338,7 @@ async fn credential_failures_disable_idle() {
         sync_wake: Arc::new(SyncWake::default()),
         control: Arc::new(IdleControl::default()),
         timing: Timing::default(),
+        diagnostics: None,
     };
     let counter = attempts.clone();
     watch(
@@ -333,6 +373,7 @@ async fn transient_oauth_rejections_back_off_before_disabling_idle() {
         sync_wake: Arc::new(SyncWake::default()),
         control: control.clone(),
         timing: Timing::default(),
+        diagnostics: None,
     };
     let counter = attempts.clone();
     let recovered_slot = recovered.clone();
@@ -368,6 +409,7 @@ async fn transient_oauth_rejections_back_off_before_disabling_idle() {
         sync_wake: Arc::new(SyncWake::default()),
         control: Arc::new(IdleControl::default()),
         timing: Timing::default(),
+        diagnostics: None,
     };
     let persistent_counter = persistent_attempts.clone();
     watch(
@@ -392,6 +434,7 @@ async fn transient_oauth_rejections_back_off_before_disabling_idle() {
         sync_wake: Arc::new(SyncWake::default()),
         control: Arc::new(IdleControl::default()),
         timing: Timing::default(),
+        diagnostics: None,
     };
     let signin_counter = signin_attempts.clone();
     watch(
@@ -524,6 +567,7 @@ async fn a_reconnect_signal_during_connect_does_not_bounce_the_new_session() {
         sync_wake,
         control: control.clone(),
         timing: Timing::default(),
+        diagnostics: None,
     };
     let counter = connects.clone();
     let mut watcher = tokio::spawn(watch(
@@ -550,4 +594,49 @@ async fn a_reconnect_signal_during_connect_does_not_bounce_the_new_session() {
     control.stop.notify_one();
     (&mut watcher).await.unwrap();
     server.await.unwrap();
+}
+
+#[test]
+fn only_real_changes_of_push_coverage_are_logged() {
+    use crate::diagnostics::{DiagnosticBackend, DiagnosticEvent, DiagnosticSink, PushState};
+
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let written = records.clone();
+    let sink: DiagnosticSink = Arc::new(move |event| written.lock().unwrap().push(event));
+    let token = WorkerToken::test_token(
+        "account".into(),
+        "source".into(),
+        crate::accounts::backend::MailBackend::ImapSmtp,
+        1,
+    );
+    let context = WatchContext {
+        health: Arc::new(watch::channel(IdleHealth::Starting).0),
+        sync_wake: Arc::new(SyncWake::default()),
+        control: Arc::new(IdleControl::default()),
+        timing: Timing::default(),
+        diagnostics: Some(PushDiagnostics::new(sink, &token)),
+    };
+    for health in [
+        IdleHealth::Starting,
+        IdleHealth::Live,
+        IdleHealth::Live,
+        IdleHealth::Reconnecting,
+        IdleHealth::Reconnecting,
+        IdleHealth::Disabled,
+    ] {
+        context.set_health(health);
+    }
+    let event = |state| DiagnosticEvent::PushState {
+        account: crate::diagnostics::account_alias("account"),
+        backend: DiagnosticBackend::Imap,
+        state,
+    };
+    assert_eq!(
+        *records.lock().unwrap(),
+        [
+            event(PushState::Live),
+            event(PushState::Reconnecting),
+            event(PushState::Disabled),
+        ]
+    );
 }

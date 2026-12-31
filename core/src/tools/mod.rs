@@ -15,8 +15,9 @@ mod drafts;
 mod error;
 mod help;
 mod mail;
-mod organize;
+pub(crate) mod organize;
 mod paging;
+pub(crate) mod reminders;
 pub(crate) mod rules;
 mod sending;
 mod spec;
@@ -50,6 +51,14 @@ pub use organize::{
     ListCategoriesOutput, ListTagsInput, ListTagsOutput, SetEmailFlagsInput, SetEmailFlagsOutput,
     SetMailTagsInput, SetMailTagsOutput, TagSummary,
 };
+pub use reminders::{
+    ActionItemTargetInput, DismissRemindersInput, DismissRemindersOutput, ListCalendarItemsInput,
+    ListCalendarItemsOutput, ListRemindersInput, ListRemindersOutput, SetActionItemStatusInput,
+    SetActionItemStatusOutput, SnoozeEmailsInput, SnoozeEmailsOutput, ToolActionItemStatus,
+    ToolCalendarItem, ToolCalendarItemKind, ToolCalendarItemKindFilter, ToolCalendarItemSource,
+    ToolCalendarItemStatusFilter, ToolReminderItem, ToolReminderKind, ToolReminderKindFilter,
+    ToolReminderStateFilter, WatchReplyInput, WatchReplyOutput,
+};
 pub use rules::{
     DeleteRuleOutput, ListRulesInput, ListRulesOutput, PreviewRuleInput, PreviewRuleOutput,
     PreviewRuleSample, RuleIdInput, RunRuleInput, RunRuleOutput, ToolMailRule,
@@ -61,5 +70,7 @@ pub use sending::{
     SendEmailInput,
 };
 pub use spec::{Annotations, AudiencePolicy, ToolCall, ToolDescriptor, ToolSpec, Tools};
-pub use trusted::{PreviousEmailTags, PreviousFlags, TrustedOutput};
+pub use trusted::{
+    PreviousActionItemStatus, PreviousEmailTags, PreviousFlags, RemindersDismissUndo, TrustedOutput,
+};
 pub use ui::{ShowEmailInput, ShowEmailOutput};

@@ -19,6 +19,7 @@ import type { E2eeBackupImportOutcome, E2eeMergePreview, E2eePickedBackup } from
 import { errorText } from '@/i18n/errors'
 import type { MailxClient } from '@/lib/mailx-client'
 import { e2eeSyncKeys, invalidateSyncedCaches } from '@/lib/query-client'
+import { normalizeRecoveryKeyInput } from '@/lib/recovery-key'
 
 type UnlockMode = 'passphrase' | 'recoveryKey'
 
@@ -85,7 +86,7 @@ export function OnboardingBackupImportDialog({
 
   const unlockPayload =
     unlockMode === 'recoveryKey'
-      ? { recoveryKey: recoveryKey.trim() }
+      ? { recoveryKey: normalizeRecoveryKeyInput(recoveryKey) }
       : { passphrase }
 
   const previewMutation = useMutation({
@@ -265,6 +266,20 @@ export function OnboardingBackupImportDialog({
                 </li>
                 <li>{t('settings:syncBackup.previewTags', { count: preview.remoteTagCount })}</li>
                 <li>{t('settings:syncBackup.previewRules', { count: preview.remoteRuleCount })}</li>
+                {preview.remoteContactCount > 0 && (
+                  <li>
+                    {t('settings:syncBackup.previewContacts', {
+                      count: preview.remoteContactCount,
+                    })}
+                  </li>
+                )}
+                {preview.remoteOpenpgpKeyCount > 0 && (
+                  <li>
+                    {t('settings:syncBackup.previewOpenpgpKeys', {
+                      count: preview.remoteOpenpgpKeyCount,
+                    })}
+                  </li>
+                )}
                 {preview.hasRemoteSecrets && (
                   <li className="text-amber-700 dark:text-amber-300">
                     {t('settings:syncBackup.previewHasSecrets')}

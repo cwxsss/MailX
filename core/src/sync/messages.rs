@@ -12,7 +12,8 @@ use crate::events::NewMailMessage;
 use crate::imap::{ExaminedMailbox, FolderStatus, ImapError, Session};
 use crate::mail::FolderRole;
 
-use super::headers::parse_header;
+use super::diagnostics::StoredMail;
+use super::headers::{MessageRecord, parse_header};
 use super::manager::{Shared, SyncError, SyncFailure, WorkerToken, with_store};
 
 const WINDOW_DAYS: i64 = 30;
@@ -408,6 +409,8 @@ pub(super) struct FolderRound {
     pub changed: bool,
     /// New unread inbox mail stored in this round.
     pub arrivals: Vec<NewMailMessage>,
+    /// Everything stored in this round, counted for the diagnostic log.
+    pub stored: StoredMail,
     /// Cached mails whose flags the server would not confirm; they keep their
     /// last known state. Reported as a retryable warning, not a failure.
     pub unresolved_flags: usize,
@@ -705,6 +708,11 @@ pub(super) async fn sync_folder(
                     .collect()
             })
             .unwrap_or_default();
+        let batch_stored = StoredMail::count(
+            &records,
+            arrived_after.map(|after| move |record: &MessageRecord| record.uid > after),
+            &arrival_since,
+        );
         let safe_highest = watermark.record_stored(records.iter().map(|record| record.uid));
         let guard = target.clone();
         let since = arrival_since.clone();
@@ -723,6 +731,7 @@ pub(super) async fn sync_folder(
             })
             .await?;
         written(stored_rows, changed)?;
+        round.stored.add(batch_stored);
         stored_new_count = stored_new_count.saturating_add(batch_record_count);
         if !batch_rule_effects.suppress_notification_ids.is_empty() {
             round
@@ -902,39 +911,100 @@ async fn refresh_cached_flags(
 ) -> Result<usize, SyncError> {
     let mut unresolved = 0;
     for batch in uids.chunks(FLAGS_BATCH_SIZE) {
-        let flags = session.fetch_flags(batch).await?;
-        let fetched: HashSet<u32> = flags.iter().map(|(uid, _)| *uid).collect();
-        store_flags(shared, token, target, flags, changed).await?;
-        let missing: Vec<u32> = batch
-            .iter()
-            .copied()
-            .filter(|uid| !fetched.contains(uid))
-            .collect();
-        if missing.is_empty() {
-            continue;
-        }
+        let present = match session.fetch_flags(batch).await {
+            Ok(flags) => {
+                let fetched: HashSet<u32> = flags.iter().map(|(uid, _)| *uid).collect();
+                store_flags(shared, token, target, flags, changed).await?;
+                let missing: Vec<u32> = batch
+                    .iter()
+                    .copied()
+                    .filter(|uid| !fetched.contains(uid))
+                    .collect();
+                if missing.is_empty() {
+                    continue;
+                }
 
-        // FETCH can omit a UID that was expunged since enumeration. Confirm
-        // disappearance in the selected folder before changing local state.
-        let present = session.search_uids(&missing, target.uid_validity).await?;
-        let gone: Vec<u32> = missing
-            .into_iter()
-            .filter(|uid| present.binary_search(uid).is_err())
-            .collect();
-        if !gone.is_empty() {
-            let guard = target.clone();
-            written(
-                with_store(shared, token, move |service| {
-                    service.mark_deleted(&guard, &gone)
-                })
-                .await?,
-                changed,
-            )?;
-        }
+                // FETCH can omit a UID that was expunged since enumeration. Confirm
+                // disappearance in the selected folder before changing local state.
+                let present = session.search_uids(&missing, target.uid_validity).await?;
+                let gone: Vec<u32> = missing
+                    .into_iter()
+                    .filter(|uid| present.binary_search(uid).is_err())
+                    .collect();
+                if !gone.is_empty() {
+                    let guard = target.clone();
+                    written(
+                        with_store(shared, token, move |service| {
+                            service.mark_deleted(&guard, &gone)
+                        })
+                        .await?,
+                        changed,
+                    )?;
+                }
+                present
+            }
+            Err(ImapError::Rejected) => {
+                // Some servers (e.g. Feishu / go-imap) reply with tagged NO to
+                // `UID FETCH <batch> (UID FLAGS)` when a batch contains an expunged
+                // UID. Confirm which UIDs remain present and only recover when at
+                // least one UID disappeared.
+                let rejected_command = session.take_rejected_command();
+                let present = session.search_uids(batch, target.uid_validity).await?;
+                let gone: Vec<u32> = batch
+                    .iter()
+                    .copied()
+                    .filter(|uid| present.binary_search(uid).is_err())
+                    .collect();
+                if gone.is_empty() {
+                    session.restore_rejected_command(rejected_command);
+                    return Err(ImapError::Rejected.into());
+                }
+                let guard = target.clone();
+                written(
+                    with_store(shared, token, move |service| {
+                        service.mark_deleted(&guard, &gone)
+                    })
+                    .await?,
+                    changed,
+                )?;
+                present
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         for retry in present.chunks(FLAGS_RETRY_BATCH_SIZE) {
-            let flags = session.retry_flags(retry).await?;
+            let (expected, flags) = match session.retry_flags(retry).await {
+                Ok(flags) => (retry.to_vec(), flags),
+                Err(ImapError::Rejected) => {
+                    let rejected_command = session.take_rejected_command();
+                    let still_present = session.search_uids(retry, target.uid_validity).await?;
+                    let newly_gone: Vec<u32> = retry
+                        .iter()
+                        .copied()
+                        .filter(|uid| still_present.binary_search(uid).is_err())
+                        .collect();
+                    if newly_gone.is_empty() {
+                        session.restore_rejected_command(rejected_command);
+                        return Err(ImapError::Rejected.into());
+                    }
+                    let guard = target.clone();
+                    written(
+                        with_store(shared, token, move |service| {
+                            service.mark_deleted(&guard, &newly_gone)
+                        })
+                        .await?,
+                        changed,
+                    )?;
+                    if still_present.is_empty() {
+                        continue;
+                    }
+                    let flags = session.retry_flags(&still_present).await?;
+                    (still_present, flags)
+                }
+                Err(error) => return Err(error.into()),
+            };
             let fetched: HashSet<u32> = flags.iter().map(|(uid, _)| *uid).collect();
-            unresolved += retry.iter().filter(|uid| !fetched.contains(uid)).count();
+            unresolved += expected.iter().filter(|uid| !fetched.contains(uid)).count();
             store_flags(shared, token, target, flags, changed).await?;
         }
     }

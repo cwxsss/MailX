@@ -1480,7 +1480,14 @@ async fn every_tool_the_agent_can_see_is_classified() {
         .tools
         .list(crate::tools::Audience::BuiltinAgent)
     {
-        let expected = if matches!(tool.id, "rules_upsert" | "rules_delete" | "rules_run") {
+        let expected = if matches!(
+            tool.id,
+            "rules_upsert"
+                | "rules_delete"
+                | "rules_run"
+                | "mail_folder_create"
+                | "mail_save_to_local"
+        ) {
             policy::Decision::Ask
         } else {
             policy::Decision::Run
@@ -4502,11 +4509,11 @@ async fn now_briefing_respects_consent_exclusions_scope_and_cache() {
 #[tokio::test]
 async fn multi_step_mail_queries_auto_compact_and_persist_checkpoint() {
     let fx = Fx::new().await;
-    // Set a tight context window (budget = 11,200 tokens, above tool definitions
+    // Set a tight context window (budget = 12,600 tokens, above tool definitions
     // + system prompt) so a verbose earlier reply triggers proactive
     // auto-compaction on the next turn.
     fx.ai
-        .set_default_model(Some(model_ref(&fx.connection_id, "m", Some(14_000))))
+        .set_default_model(Some(model_ref(&fx.connection_id, "m", Some(18_000))))
         .await
         .unwrap();
     let long_reply =
@@ -4651,7 +4658,7 @@ async fn chat_injects_client_time_zone_into_system_prompt() {
 async fn regenerating_a_compacted_turn_preserves_checkpoint_across_reload() {
     let fx = Fx::new().await;
     fx.ai
-        .set_default_model(Some(model_ref(&fx.connection_id, "m", Some(14_000))))
+        .set_default_model(Some(model_ref(&fx.connection_id, "m", Some(18_000))))
         .await
         .unwrap();
     let long_reply =
@@ -5009,4 +5016,465 @@ async fn rules_ai_draft_checks_consent_and_drops_excluded_account_current_form()
     );
     assert!(!sent_prompt.contains("SecretTag"), "{sent_prompt}");
     assert!(!sent_prompt.contains("Secret Payroll"), "{sent_prompt}");
+}
+
+#[tokio::test]
+async fn reminders_and_calendar_tools_follow_organize_policy_and_build_confirm_details() {
+    let fx = Fx::new().await;
+    let direct = AssistantSettings {
+        organize: AssistantMode::Direct,
+        ..AssistantSettings::default()
+    };
+    let ask = AssistantSettings {
+        organize: AssistantMode::Ask,
+        ..AssistantSettings::default()
+    };
+
+    for read_tool in ["reminders_list", "calendar_items_list"] {
+        assert!(policy::is_known(read_tool));
+        assert!(policy::is_read(read_tool));
+        assert_eq!(
+            policy::classify(read_tool, &ask, policy::DraftSource::Unknown),
+            policy::Decision::Run
+        );
+    }
+    for write_tool in [
+        "mail_snooze",
+        "mail_watch_reply",
+        "reminders_dismiss",
+        "action_item_set_status",
+    ] {
+        assert!(policy::is_known(write_tool));
+        assert!(!policy::is_read(write_tool));
+        assert_eq!(
+            policy::classify(write_tool, &direct, policy::DraftSource::Unknown),
+            policy::Decision::Run
+        );
+        assert_eq!(
+            policy::classify(write_tool, &ask, policy::DraftSource::Unknown),
+            policy::Decision::Ask
+        );
+    }
+
+    let grant = policy::grant(&ask, std::slice::from_ref(&fx.account));
+    let seen = std::collections::HashSet::new();
+    let future = (chrono::Utc::now() + chrono::Duration::days(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let snooze_req = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_snooze",
+        &json!({ "emailIds": [fx.emails[0]], "snoozedUntil": future }),
+        &seen,
+    )
+    .unwrap();
+    assert_eq!(snooze_req.action, ConfirmAction::Organize);
+    match snooze_req.details {
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::Snooze { until },
+            count,
+            ..
+        } => {
+            assert_eq!(count, 1);
+            assert!(until.is_some());
+        }
+        other => panic!("unexpected snooze confirm details: {other:?}"),
+    }
+
+    let unsnooze_req = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_snooze",
+        &json!({ "emailIds": [fx.emails[0]], "snoozedUntil": null }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        unsnooze_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::Snooze { until: None },
+            count: 1,
+            ..
+        }
+    ));
+
+    let watch_req = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_watch_reply",
+        &json!({ "emailIds": [fx.emails[0]], "dueAt": future }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        watch_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::WatchReply { due_at: Some(_) },
+            count: 1,
+            ..
+        }
+    ));
+
+    let dismiss_req = confirm::build(
+        &fx.core,
+        &grant,
+        "reminders_dismiss",
+        &json!({ "reminderIds": [format!("awaitingReply:{}", fx.emails[0])] }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        dismiss_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::DismissReminders,
+            count: 1,
+            ..
+        }
+    ));
+
+    let status_req = confirm::build(
+        &fx.core,
+        &grant,
+        "action_item_set_status",
+        &json!({
+            "items": [{ "emailId": fx.emails[0], "itemId": "ics:1" }],
+            "status": "added"
+        }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        status_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::ActionItemStatus {
+                status: crate::mail::action_items::ActionItemStatus::Added,
+                item_count: 1,
+            },
+            count: 1,
+            ..
+        }
+    ));
+
+    // Regression (M6): confirm::build rejects empty/oversized inputs on reminders_dismiss
+    // and action_item_set_status, deduplicates emailIds, and ignores nonexistent reminder IDs.
+    assert!(confirm::build(&fx.core, &grant, "reminders_dismiss", &json!({}), &seen).is_err());
+    let over_reminders: Vec<String> = (0..51)
+        .map(|i| format!("awaitingReply:missing-{i}"))
+        .collect();
+    assert!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "reminders_dismiss",
+            &json!({ "reminderIds": over_reminders }),
+            &seen,
+        )
+        .is_err()
+    );
+    let dedup_dismiss = confirm::build(
+        &fx.core,
+        &grant,
+        "reminders_dismiss",
+        &json!({
+            "reminderIds": [format!("snooze:{}:nonexistent-key", fx.account)],
+            "emailIds": [fx.emails[0], fx.emails[0]]
+        }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        dedup_dismiss.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::DismissReminders,
+            count: 1,
+            ..
+        }
+    ));
+
+    assert!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "action_item_set_status",
+            &json!({ "items": [], "status": "added" }),
+            &seen,
+        )
+        .is_err()
+    );
+    let over_items: Vec<serde_json::Value> = (0..21)
+        .map(|i| json!({ "emailId": fx.emails[0], "itemId": format!("ics:{i}") }))
+        .collect();
+    assert!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "action_item_set_status",
+            &json!({ "items": over_items, "status": "added" }),
+            &seen,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn folder_organize_tools_enforce_policy_and_build_confirmation_cards() {
+    let fx = Fx::new().await;
+    let direct = AssistantSettings {
+        organize: AssistantMode::Direct,
+        ..AssistantSettings::default()
+    };
+    let ask = AssistantSettings {
+        organize: AssistantMode::Ask,
+        ..AssistantSettings::default()
+    };
+    assert_eq!(
+        policy::classify("mail_move", &direct, policy::DraftSource::Unknown),
+        policy::Decision::Run
+    );
+    assert_eq!(
+        policy::classify("mail_move", &ask, policy::DraftSource::Unknown),
+        policy::Decision::Ask
+    );
+    for always_confirm in ["mail_folder_create", "mail_save_to_local"] {
+        assert_eq!(
+            policy::classify(always_confirm, &direct, policy::DraftSource::Unknown),
+            policy::Decision::Ask
+        );
+    }
+
+    let local_folder = fx.core.create_local_folder("Receipts", None).unwrap();
+    let local_sub = fx
+        .core
+        .create_local_folder("2027", Some(&local_folder.id))
+        .unwrap();
+    let grant = policy::grant(&ask, &[fx.account.clone(), local_folder.account_id.clone()]);
+    let seen = std::collections::HashSet::new();
+
+    // mail_folder_create confirmation for remote account and nested local folder.
+    let remote_create = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_folder_create",
+        &json!({ "accountId": fx.account, "name": "Projects" }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        remote_create.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::CreateFolder {
+                ref folder_name,
+                parent_folder: None,
+                is_local: false,
+                ..
+            },
+            count: 0,
+            ..
+        } if folder_name == "Projects"
+    ));
+
+    let local_create = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_folder_create",
+        &json!({
+            "accountId": local_folder.account_id,
+            "name": "Q1",
+            "parentId": local_sub.id
+        }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        local_create.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::CreateFolder {
+                ref folder_name,
+                parent_folder: Some(ref parent),
+                is_local: true,
+                ..
+            },
+            ..
+        } if folder_name == "Q1" && parent == "Receipts / 2027"
+    ));
+
+    // mail_save_to_local confirmation shows full local path and rejects duplicates & local-sent ids.
+    let save_req = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_save_to_local",
+        &json!({
+            "emailIds": [fx.emails[0]],
+            "targetFolderId": local_sub.id
+        }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        save_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::SaveToLocal { ref target_folder },
+            count: 1,
+            ..
+        } if target_folder == "Receipts / 2027"
+    ));
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "mail_save_to_local",
+            &json!({ "emailIds": [fx.emails[0], fx.emails[0]], "targetFolderId": local_sub.id }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "mail_save_to_local",
+            &json!({ "emailIds": ["local-sent:abc"], "targetFolderId": local_sub.id }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
+
+    // Excluding Local Folders account rejects mail_save_to_local confirmation with NotFound.
+    let narrowed = crate::tools::Grant::new(
+        crate::tools::AccountScope::Only(vec![fx.account.clone()]),
+        grant.actions.iter().copied(),
+    );
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &narrowed,
+            "mail_save_to_local",
+            &json!({ "emailIds": [fx.emails[0]], "targetFolderId": local_sub.id }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
+
+    // mail_move confirmation resolves source & target folder names and rejects invalid preconditions.
+    let folders = fx.core.mail_folders_light(&fx.account).unwrap();
+    let inbox_id = folders
+        .iter()
+        .find(|f| f.role == crate::mail::FolderRole::Inbox)
+        .unwrap()
+        .id
+        .clone();
+    // Same source and target folder must fail validation before prompting.
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "mail_move",
+            &json!({
+                "accountId": fx.account,
+                "sourceFolderId": inbox_id,
+                "targetFolderId": inbox_id,
+                "emailIds": [fx.emails[0]]
+            }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
+    // Insert a second selectable filing folder for the remote account to test happy-path move & wrong-folder rejection.
+    let archive_id = uuid::Uuid::new_v4().to_string();
+    let mbs: String = fx
+        .db
+        .query_row(
+            "SELECT mailbox_source_id FROM accounts WHERE id = ?1",
+            [&fx.account],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fx.db
+        .execute(
+            "INSERT INTO folders (id, account_id, mailbox_source_id, remote_name, parent_id, name, delimiter, role, selectable, attributes, unread_count, total_count, uid_next, uid_validity, synced_at, origin)
+             VALUES (?1, ?2, ?3, 'Archive', NULL, 'Archive', '/', 'archive', 1, '[]', 0, 0, 1, 1, '2026-01-01T00:00:00.000Z', 'remote')",
+            rusqlite::params![archive_id, fx.account, mbs],
+        )
+        .unwrap();
+    let move_req = confirm::build(
+        &fx.core,
+        &grant,
+        "mail_move",
+        &json!({
+            "accountId": fx.account,
+            "sourceFolderId": inbox_id,
+            "targetFolderId": archive_id,
+            "emailIds": [fx.emails[0]]
+        }),
+        &seen,
+    )
+    .unwrap();
+    assert!(matches!(
+        move_req.details,
+        ConfirmationDetails::Organize {
+            change: OrganizeChange::Move {
+                ref target_folder,
+                ..
+            },
+            count: 1,
+            ..
+        } if target_folder == "Archive"
+    ));
+    // Message not in sourceFolderId must fail validation before prompting.
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &grant,
+            "mail_move",
+            &json!({
+                "accountId": fx.account,
+                "sourceFolderId": archive_id,
+                "targetFolderId": inbox_id,
+                "emailIds": [fx.emails[0]]
+            }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
+
+    // POP3 accounts must be rejected in mail_folder_create confirmation (not misclassified as local).
+    let pop3_id = uuid::Uuid::new_v4().to_string();
+    fx.db
+        .execute(
+            "INSERT INTO accounts (id, revision, display_name, email_address, provider_id, protocol_kind, mailbox_source_id, created_at, updated_at)
+             VALUES (?1, 1, 'POP3 Box', 'pop@example.test', NULL, 'pop3', 'pop3:1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [&pop3_id],
+        )
+        .unwrap();
+    let grant_with_pop3 = policy::grant(
+        &ask,
+        &[
+            fx.account.clone(),
+            local_folder.account_id.clone(),
+            pop3_id.clone(),
+        ],
+    );
+    assert_eq!(
+        confirm::build(
+            &fx.core,
+            &grant_with_pop3,
+            "mail_folder_create",
+            &json!({ "accountId": pop3_id, "name": "Nope" }),
+            &seen,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Validation
+    );
 }

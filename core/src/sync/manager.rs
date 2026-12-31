@@ -17,17 +17,23 @@ use tokio::time::Instant;
 use ts_rs::TS;
 
 use super::cadence::{Activity, Cadence, FRONT_WAKE_MIN_GAP, FULL_SWEEP_MIN_INTERVAL};
-use super::diagnostics::RoundDiagnostics;
+use super::diagnostics::{
+    AnnouncedMail, PushDiagnostics, RoundDiagnostics, StoredMail, folder_alias, log_new_mail,
+    token_backend,
+};
+use super::held::{self, HOLD_LIMIT, HeldSession};
 use super::idle::{self, IdleControl, IdleHealth};
+use super::sign_in::{SignInGate, SignInGates, with_jitter};
 use super::{
     backfill::{self, BackfillTurn},
     folders, messages, writeback,
 };
 use crate::accounts::AccountService;
 use crate::accounts::sync_plan::PlanError;
+use crate::diagnostics::ImapLoginChannel;
 use crate::error::{AppError, ErrorCode};
 use crate::events::{CoreEvent, Events, NewMailMessage};
-use crate::imap::{self, ImapError, Session};
+use crate::imap::{ImapError, Session};
 use crate::net::NetError;
 use crate::net::certificate::CertificateProblem;
 use crate::settings::{SyncInterval, SyncWindow};
@@ -63,12 +69,13 @@ const CERT_RETRY_DELAYS: [Duration; MAX_CERT_REJECTION_RETRIES as usize] = [
 /// capped at 5 minutes, with jitter so accounts do not retry in lockstep
 /// (docs/architecture/mail-sync.md §2).
 fn backoff(failures: u32) -> Duration {
-    let base = Duration::from_secs(1u64 << failures.min(9)).min(Duration::from_secs(300));
-    // Up to 25% extra; the clock's sub-second part is random enough for spreading retries.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.subsec_nanos());
-    base + base.mul_f64(f64::from(nanos % 1000) / 4000.0)
+    with_jitter(Duration::from_secs(1u64 << failures.min(9)).min(Duration::from_secs(300)))
+}
+
+/// [`backoff`] after the server refused a sign-in for having too many
+/// connections open: it needs a while to notice that some have closed.
+fn crowded_backoff(failures: u32) -> Duration {
+    backoff(failures).max(with_jitter(Duration::from_secs(20)))
 }
 
 fn now_rfc3339() -> String {
@@ -90,6 +97,9 @@ pub enum SyncFailureCode {
     Authentication,
     /// An OAuth mailbox must be signed in again. Not retried until then.
     SignInRequired,
+    /// The server is limiting sign-ins or is briefly unavailable. The
+    /// credentials are not in question; retried like a network failure.
+    ServerBusy,
     /// Provider security policy; only an explicit refresh/settings change retries.
     ProviderPolicy,
     /// The saved password was confirmed for other settings and needs re-entry.
@@ -268,6 +278,9 @@ pub(super) struct Shared {
     /// recovery from a stopped `Authentication` state and has not yet
     /// authenticated round 1 (suppresses concurrent write-back / push logins).
     pending_single_shot_auth: Mutex<HashMap<String, u32>>,
+    /// How the servers currently treat sign-ins, shared with every other
+    /// connection of the accounts.
+    sign_ins: Arc<SignInGates>,
 }
 
 impl Shared {
@@ -283,6 +296,7 @@ impl Shared {
             offline_notifier: Mutex::new(None),
             writer_wakers: Mutex::new(HashMap::new()),
             pending_single_shot_auth: Mutex::new(HashMap::new()),
+            sign_ins: crate::accounts::lock_service(service).sign_ins.clone(),
         })
     }
 
@@ -555,31 +569,59 @@ impl Shared {
         }
     }
 
-    /// Tells the host about new mail found in one folder of a current worker.
+    /// Tells the host about new mail found in one folder of a current worker,
+    /// and the diagnostic log how much of what was stored counted as new.
     pub(super) async fn announce(
         self: &Arc<Self>,
         token: &WorkerToken,
+        folder_id: &str,
+        stored: StoredMail,
         arrivals: Vec<NewMailMessage>,
         suppressed_notification_ids: HashSet<String>,
     ) {
-        if arrivals.is_empty() {
+        let log = (stored.total > 0)
+            .then(|| self.events.diagnostics())
+            .flatten();
+        if arrivals.is_empty() && log.is_none() {
             return;
         }
         let id = token.account_id.clone();
-        let account_id = token.account_id.clone();
-        let Ok((inbox_mail, notification_mail)) = with_store(self, token, move |service| {
+        let source = token.source.clone();
+        let folder = folder_id.to_owned();
+        let arrived = arrivals.len();
+        let logged = log.is_some();
+        let Ok((inbox, inbox_mail, notification_mail)) = with_store(self, token, move |service| {
+            let inbox = logged
+                && service
+                    .inbox_folder_ids(&id, &source)
+                    .is_ok_and(|ids| ids.contains(&folder));
+            if arrivals.is_empty() {
+                return Ok((inbox, None, None));
+            }
             let account = service.get(&id)?;
-            service.prepare_inbox_arrivals(
-                &account_id,
+            let (inbox_mail, notification_mail) = service.prepare_inbox_arrivals(
+                &id,
                 account.display_name,
                 arrivals,
                 &suppressed_notification_ids,
-            )
+            )?;
+            Ok((inbox, inbox_mail, notification_mail))
         })
         .await
         else {
             return;
         };
+        if let Some(sink) = log {
+            log_new_mail(
+                &sink,
+                &token.account_id,
+                token_backend(token),
+                folder_alias(folder_id),
+                inbox,
+                stored,
+                AnnouncedMail::new(arrived, inbox_mail.as_ref(), notification_mail.as_ref()),
+            );
+        }
         if let Some(inbox_mail) = inbox_mail {
             self.events.on_inbox_arrivals(&inbox_mail);
         }
@@ -893,6 +935,7 @@ impl SyncManager {
                 offline_notifier: Mutex::new(None),
                 writer_wakers: Mutex::new(HashMap::new()),
                 pending_single_shot_auth: Mutex::new(HashMap::new()),
+                sign_ins: crate::accounts::lock_service(&service).sign_ins.clone(),
             }),
             runtime,
             retired: Mutex::new(HashSet::new()),
@@ -1107,6 +1150,12 @@ impl SyncManager {
                             }
                         }
                         writeback::RoundEnd::Retry(_) => {
+                            // Another change cannot get through any earlier
+                            // while the server limits sign-ins.
+                            if let Some(gate) = shared.sign_ins.paused(&account) {
+                                gate.opened().await;
+                                continue;
+                            }
                             let wait = writeback::retry_delay(failures);
                             failures = failures.saturating_add(1);
                             // A new change ends the wait early.
@@ -1157,6 +1206,7 @@ impl SyncManager {
     /// most one probe attempt. Other stopped setup/credential failures still
     /// require a connection settings or sign-in change.
     pub(crate) fn refresh(&self, account_id: &str) -> bool {
+        self.shared.sign_ins.allow_now(account_id);
         let stopped_code = self.shared.states.lock().ok().and_then(|states| {
             states
                 .get(account_id)
@@ -1271,6 +1321,7 @@ impl SyncManager {
                 | SyncFailureCode::Network
                 | SyncFailureCode::Proxy
                 | SyncFailureCode::Timeout
+                | SyncFailureCode::ServerBusy
                 | SyncFailureCode::Authentication,
                 true,
             )) => self.refresh(account_id),
@@ -1556,6 +1607,7 @@ impl SyncManager {
     /// Starts, or restarts with fresh settings, the worker for an account.
     /// An old connection is never reused after the account changes.
     pub(crate) fn restart(&self, account_id: &str) {
+        self.shared.sign_ins.allow_now(account_id);
         self.restart_inner(account_id, false, false);
     }
 
@@ -1778,6 +1830,11 @@ impl SyncManager {
             sync_wake,
             control: control.clone(),
             timing: idle::Timing::default(),
+            diagnostics: self
+                .shared
+                .events
+                .diagnostics()
+                .map(|sink| PushDiagnostics::new(sink, &token)),
         };
         let shared = self.shared.clone();
         let task = if token.is_ews() {
@@ -2145,6 +2202,11 @@ impl WorkerHooks {
                     sync_wake: live.wake.clone(),
                     control: control.clone(),
                     timing: idle::Timing::default(),
+                    diagnostics: live
+                        .shared
+                        .events
+                        .diagnostics()
+                        .map(|sink| PushDiagnostics::new(sink, &live.token)),
                 };
                 let task = if live.token.is_ews() {
                     live.runtime.spawn(super::ews_push::run(
@@ -2203,6 +2265,23 @@ enum Pause {
     /// focus or routine wakes, but wakes immediately on manual refresh or
     /// network-online recovery.
     CertBackoff(Duration),
+    /// The server limits sign-ins: until the pause shared by the account's
+    /// connections is over.
+    SignIns(Arc<SignInGate>),
+    /// The server found too many connections open.
+    Crowded(Duration),
+}
+
+impl Pause {
+    /// Whether the server asked for this wait and it is not over yet. Only a
+    /// person asking for a refresh cuts it short, not focus or push.
+    fn asked_for(&self, waited: Duration) -> bool {
+        match self {
+            Self::SignIns(gate) => gate.paused(),
+            Self::Crowded(wait) => waited < *wait,
+            _ => false,
+        }
+    }
 }
 
 /// Folder and listing revisions summed: moves whenever a round changed anything
@@ -2284,6 +2363,7 @@ async fn run_with_options(
     let mut last_full_sweep: Option<Instant> = None;
     let mut memory = messages::FolderMemory::new();
     let mut cadence = Cadence;
+    let mut held: Option<HeldSession> = None;
     let sink = shared.events.diagnostics();
     let mut failed_at: Option<Instant> = None;
     loop {
@@ -2320,6 +2400,8 @@ async fn run_with_options(
         }
         if wake.take_reset_backoff() {
             failures = 0;
+            // The network changed under the connection.
+            held = None;
         }
         let _ = wake.take_manual_refresh();
         let reconcile = wake.take_reconcile();
@@ -2407,6 +2489,7 @@ async fn run_with_options(
                 fast_folder_ids.as_ref(),
                 &active_requested_folders,
                 diagnostics.as_ref(),
+                &mut held,
             )
             .await,
             &mut oauth_rejections,
@@ -2501,6 +2584,7 @@ async fn run_with_options(
                 Pause::Cadence
             }
             Outcome::Transient(failure) => {
+                let server_busy = failure.code == SyncFailureCode::ServerBusy;
                 shared.update(&token, |state| {
                     state.phase = SyncPhase::Failed;
                     state.failure = Some(failure);
@@ -2512,6 +2596,15 @@ async fn run_with_options(
                     Pause::AuthBackoff(wait)
                 } else if let Some(wait) = cert_delay {
                     Pause::CertBackoff(wait)
+                } else if server_busy {
+                    match shared.sign_ins.paused(&token.account_id) {
+                        Some(gate) => Pause::SignIns(gate),
+                        None => {
+                            let wait = crowded_backoff(failures);
+                            failures = failures.saturating_add(1);
+                            Pause::Crowded(wait)
+                        }
+                    }
                 } else {
                     let wait = backoff(failures);
                     failures = failures.saturating_add(1);
@@ -2543,7 +2636,7 @@ async fn run_with_options(
         };
         if matches!(pause, Pause::Cadence) && !wake.has_pending_hot_wake() {
             let before_backfill = revision_total(&shared, &token);
-            let turn = backfill::run_budgeted(&shared, &token, &wake).await;
+            let turn = backfill::run_budgeted(&shared, &token, &wake, &mut held).await;
             if revision_total(&shared, &token) != before_backfill {
                 shared.notify_offline(&token.account_id);
             }
@@ -2562,18 +2655,31 @@ async fn run_with_options(
                 }
             }
         }
-        if !wait_for_next_round(
-            &pause,
-            &mut cadence,
-            &shared,
-            &token.account_id,
-            &wake,
-            &mut activity,
-            &mut idle_health,
-            &mut config_rev,
+        let next_round = match &pause {
+            Pause::Cadence => cadence.wait_for(
+                *activity.borrow(),
+                shared.effective_sync_interval(&token.account_id),
+                *idle_health.borrow() == IdleHealth::Live,
+            ),
+            _ => None,
+        };
+        let go_on = held::wait_with(
+            &mut held,
+            next_round.is_some_and(|wait| wait < HOLD_LIMIT),
+            shared.sign_ins.current(&token.account_id),
+            wait_for_next_round(
+                &pause,
+                &mut cadence,
+                &shared,
+                &token.account_id,
+                &wake,
+                &mut activity,
+                &mut idle_health,
+                &mut config_rev,
+            ),
         )
-        .await
-        {
+        .await;
+        if !go_on {
             return;
         }
     }
@@ -2609,18 +2715,27 @@ async fn wait_for_next_round(
         let is_auth_backoff = matches!(pause, Pause::AuthBackoff(_));
         let is_cert_backoff = matches!(pause, Pause::CertBackoff(_));
         let is_bounded_backoff = is_auth_backoff || is_cert_backoff;
+        // Something asked for while the server wanted this wait is served when
+        // it ends, also in Manual mode.
+        let retries = !interval.is_manual()
+            || (matches!(pause, Pause::SignIns(_) | Pause::Crowded(_))
+                && wake.has_pending_hot_wake());
         let wait = match pause {
-            Pause::Backoff(_) | Pause::AuthBackoff(_) | Pause::CertBackoff(_)
-                if interval.is_manual() =>
-            {
-                None
-            }
-            Pause::Backoff(wait) | Pause::AuthBackoff(wait) | Pause::CertBackoff(wait) => {
-                Some(*wait)
-            }
             Pause::Cadence => cadence.wait_for(current, interval, idle_live),
+            Pause::SignIns(_) => None,
+            _ if !retries => None,
+            Pause::Backoff(wait)
+            | Pause::AuthBackoff(wait)
+            | Pause::CertBackoff(wait)
+            | Pause::Crowded(wait) => Some(*wait),
         };
         tokio::select! {
+            () = async {
+                match pause {
+                    Pause::SignIns(gate) if retries => gate.opened().await,
+                    _ => std::future::pending::<()>().await,
+                }
+            } => return true,
             () = async {
                 match wait {
                     Some(duration) => tokio::time::sleep_until(ended + duration).await,
@@ -2632,6 +2747,9 @@ async fn wait_for_next_round(
                     continue;
                 }
                 if is_cert_backoff && !wake.take_manual_refresh() && !wake.has_reset_backoff() {
+                    continue;
+                }
+                if pause.asked_for(ended.elapsed()) && !wake.take_manual_refresh() {
                     continue;
                 }
                 cadence.reset();
@@ -2652,6 +2770,7 @@ async fn wait_for_next_round(
                     return false;
                 }
                 if !is_bounded_backoff
+                    && !pause.asked_for(ended.elapsed())
                     && current != Activity::Active
                     && *activity.borrow() == Activity::Active
                     && !shared.effective_sync_interval(account_id).is_manual()
@@ -2744,6 +2863,7 @@ async fn sync_once(
     fast_folder_ids: Option<&HashSet<String>>,
     requested_folders: &HashSet<String>,
     diagnostics: Option<&RoundDiagnostics>,
+    held: &mut Option<HeldSession>,
 ) -> Outcome {
     if token.is_ews() {
         return super::ews::sync_once(
@@ -2806,9 +2926,16 @@ async fn sync_once(
     if shared.policy_blocked(token) {
         return classify(ImapError::ProviderPolicy);
     }
-    let mut session = match imap::open_session(&plan.route, &plan.login).await {
-        Ok(session) => session,
-        Err(error) => return classify(error),
+    let connect = || {
+        super::diagnostics::open_session(&plan, ImapLoginChannel::Sync, shared.events.diagnostics())
+    };
+    let proxy = plan.route.proxy_now(&plan.login.host, plan.login.port);
+    let mut session = match held::resume(held, proxy.as_ref()).await {
+        Some(session) => session,
+        None => match connect().await {
+            Ok(session) => session,
+            Err(error) => return classify(error),
+        },
     };
     let listed = fast_folder_ids.is_none() && folders_due(*last_folder_refresh);
     if listed {
@@ -2856,16 +2983,61 @@ async fn sync_once(
             .collect(),
         None => all_targets,
     };
-    sync_targets(shared, token, targets, session, memory, diagnostics, || {
-        imap::open_session(&plan.route, &plan.login)
-    })
-    .await
+    let mut kept = None;
+    let outcome = sync_targets_keeping(
+        shared,
+        token,
+        targets,
+        session,
+        memory,
+        diagnostics,
+        connect,
+        &mut kept,
+    )
+    .await;
+    *held = kept.map(|session| HeldSession::new(session, proxy));
+    outcome
+}
+
+/// [`sync_targets_keeping`] for a connection that serves one round only.
+#[cfg(test)]
+async fn sync_targets<F, Fut>(
+    shared: &Arc<Shared>,
+    token: &WorkerToken,
+    targets: Vec<(String, String)>,
+    session: Session,
+    memory: &mut messages::FolderMemory,
+    diagnostics: Option<&RoundDiagnostics>,
+    connect: F,
+) -> Outcome
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Session, ImapError>>,
+{
+    let mut kept = None;
+    let outcome = sync_targets_keeping(
+        shared,
+        token,
+        targets,
+        session,
+        memory,
+        diagnostics,
+        connect,
+        &mut kept,
+    )
+    .await;
+    if let Some(session) = kept {
+        let _ = session.logout().await;
+    }
+    outcome
 }
 
 /// Each target is attempted once per round. A poisoned session is dropped,
 /// then reconnects (with bounded exponential backoff) resume at the next target.
 /// Persistent account outages retain that position rather than restarting INBOX.
-async fn sync_targets<F, Fut>(
+/// A connection that still works at the end is left in `kept`.
+#[allow(clippy::too_many_arguments)]
+async fn sync_targets_keeping<F, Fut>(
     shared: &Arc<Shared>,
     token: &WorkerToken,
     targets: Vec<(String, String)>,
@@ -2873,6 +3045,7 @@ async fn sync_targets<F, Fut>(
     memory: &mut messages::FolderMemory,
     diagnostics: Option<&RoundDiagnostics>,
     mut connect: F,
+    kept: &mut Option<Session>,
 ) -> Outcome
 where
     F: FnMut() -> Fut,
@@ -2883,6 +3056,7 @@ where
     }
     let mut session = Some(session);
     let mut reconnect_failures = 0u32;
+    let mut server_busy = false;
     let mut failed = None;
     let mut isolated_rejection = None;
     let mut any_succeeded = false;
@@ -2912,16 +3086,22 @@ where
                 if shared.policy_blocked(token) {
                     return classify(ImapError::ProviderPolicy);
                 }
-                let delay = backoff(reconnect_failures.saturating_sub(1));
-                tokio::time::sleep(delay).await;
+                let failures = reconnect_failures.saturating_sub(1);
+                let waiting = Instant::now();
+                match shared.sign_ins.paused(&token.account_id) {
+                    Some(gate) if server_busy => gate.opened().await,
+                    _ if server_busy => tokio::time::sleep(crowded_backoff(failures)).await,
+                    _ => tokio::time::sleep(backoff(failures)).await,
+                }
                 if shared.policy_blocked(token) {
                     return classify(ImapError::ProviderPolicy);
                 }
                 if let Some(log) = diagnostics {
-                    log.retry(delay);
+                    log.retry(waiting.elapsed());
                 }
                 match connect().await {
                     Ok(mut connected) => {
+                        server_busy = false;
                         if let Some(log) = diagnostics {
                             log.attach(&mut connected);
                         }
@@ -2937,6 +3117,7 @@ where
                                 log.failure(&failure);
                             }
                             reconnect_failures = reconnect_failures.saturating_add(1);
+                            server_busy = failure.code == SyncFailureCode::ServerBusy;
                             shared.update(token, |state| {
                                 state.phase = SyncPhase::Failed;
                                 state.failure = Some(failure);
@@ -2968,6 +3149,8 @@ where
             shared
                 .announce(
                     token,
+                    &folder_id,
+                    round.stored,
                     round.arrivals,
                     round.rule_effects.suppress_notification_ids,
                 )
@@ -3055,11 +3238,7 @@ where
                             SyncFailureCode::Protocol | SyncFailureCode::FolderUnavailable
                         )
                     {
-                        log.folder_failure(
-                            super::diagnostics::folder_alias(&folder_id),
-                            failure.code,
-                            command.clone(),
-                        );
+                        log.folder_failure(folder_alias(&folder_id), failure.code, command.clone());
                     }
                     let failure = match outcome {
                         Outcome::Transient(failure) => failure,
@@ -3109,9 +3288,7 @@ where
             }
         }
     }
-    if let Some(session) = session {
-        let _ = session.logout().await;
-    }
+    *kept = session;
     let account_failure = if any_succeeded || !has_targets {
         failed
     } else {
@@ -3145,6 +3322,9 @@ pub(super) fn classify(error: ImapError) -> Outcome {
             Outcome::Blocked(failure(SyncFailureCode::SignInRequired, None, false))
         }
         ImapError::OAuthRejected => Outcome::OAuthRejected,
+        ImapError::ServerBusy => {
+            Outcome::Transient(failure(SyncFailureCode::ServerBusy, None, true))
+        }
         ImapError::Unsupported(_) => {
             Outcome::Blocked(failure(SyncFailureCode::Unsupported, detail, false))
         }
@@ -3183,6 +3363,7 @@ pub(crate) fn failure(
     let message = match code {
         SyncFailureCode::Authentication => "服务器拒绝了登录，请检查用户名和密码或授权码。",
         SyncFailureCode::SignInRequired => "邮箱登录已过期，请在账号设置中重新登录。",
+        SyncFailureCode::ServerBusy => "邮箱服务器暂时限制登录，稍后自动重试。",
         SyncFailureCode::ProviderPolicy => "服务商安全策略拒绝访问，请按服务商指引处理后手动重试。",
         SyncFailureCode::CredentialUntrusted => {
             "服务器或登录身份已改变，请在账号设置中重新输入密码。"
@@ -3545,6 +3726,7 @@ mod tests {
                 offline_notifier: Mutex::new(None),
                 writer_wakers: Mutex::new(HashMap::new()),
                 pending_single_shot_auth: Mutex::new(HashMap::new()),
+                sign_ins: Arc::default(),
                 events: Arc::new(|_: &CoreEvent| {}),
             });
             let wake = Arc::new(SyncWake::default());
@@ -3600,6 +3782,74 @@ mod tests {
         let mut waiting = Waiting::start(Pause::Cadence, Cadence, Activity::Active);
         let waited = waiting.finished_within(Duration::from_secs(60)).await;
         assert_eq!(waited, Some(Duration::from_secs(20)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_the_server_asked_for_is_only_cut_short_by_a_person() {
+        fn sign_ins() -> Pause {
+            let gate = Arc::new(SignInGate::default());
+            gate.refuse();
+            Pause::SignIns(gate)
+        }
+        let crowded = || Pause::Crowded(Duration::from_secs(22));
+        for pause in [sign_ins(), crowded()] {
+            let mut waiting = Waiting::start(pause, Cadence, Activity::Background);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waiting.activity.send(Activity::Active).unwrap();
+            waiting.wake.notify_reconcile_inbox();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waiting.wake.notify_network_online();
+            let waited = waiting.finished_within(Duration::from_secs(60)).await;
+            let waited = waited.expect("the wait ends by itself");
+            assert!(
+                (Duration::from_secs(20)..=Duration::from_secs(25)).contains(&waited),
+                "{waited:?}"
+            );
+        }
+        for pause in [sign_ins(), crowded()] {
+            let mut waiting = Waiting::start(pause, Cadence, Activity::Active);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            waiting.wake.notify_manual_refresh();
+            let waited = waiting.finished_within(Duration::from_secs(60)).await;
+            assert_eq!(waited, Some(Duration::from_secs(5)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_manual_mode_only_a_request_is_retried_after_the_server_asked_to_wait() {
+        let gate = Arc::new(SignInGate::default());
+        gate.refuse();
+        for pause in [
+            Pause::SignIns(gate),
+            Pause::Crowded(Duration::from_secs(22)),
+        ] {
+            let mut waiting = Waiting::start_with(
+                pause,
+                Cadence,
+                Activity::Active,
+                IdleHealth::Starting,
+                SyncInterval::Manual,
+            );
+            let hour = Duration::from_secs(60 * 60);
+            assert_eq!(waiting.finished_within(hour).await, None);
+            // Long over: opening a folder is served right away.
+            assert!(waiting.wake.request_folder("folder"));
+            assert_eq!(waiting.finished_within(hour).await, Some(hour));
+
+            let gate = Arc::new(SignInGate::default());
+            gate.refuse();
+            let mut waiting = Waiting::start_with(
+                Pause::SignIns(gate),
+                Cadence,
+                Activity::Active,
+                IdleHealth::Starting,
+                SyncInterval::Manual,
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(waiting.wake.request_folder("folder"));
+            let waited = waiting.finished_within(hour).await.expect("served later");
+            assert!(waited >= Duration::from_secs(20), "{waited:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -4761,6 +5011,7 @@ mod tests {
             offline_notifier: Mutex::new(None),
             writer_wakers: Mutex::new(HashMap::new()),
             pending_single_shot_auth: Mutex::new(HashMap::new()),
+            sign_ins: Arc::default(),
             events: Arc::new(|_: &CoreEvent| {}),
         };
         let token = WorkerToken {
@@ -4847,6 +5098,7 @@ mod tests {
             offline_notifier: Mutex::new(None),
             writer_wakers: Mutex::new(HashMap::new()),
             pending_single_shot_auth: Mutex::new(HashMap::new()),
+            sign_ins: Arc::default(),
             events: Arc::new(|_: &CoreEvent| {}),
         };
         let token = WorkerToken {
